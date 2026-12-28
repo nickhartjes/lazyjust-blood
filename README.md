@@ -20,6 +20,8 @@ just build      # dist/lazyjust
 just install    # copies it to ~/.local/bin
 ```
 
+The first build downloads Blood's packages, about 200 MB, so it takes a while.
+
 Blood looks for C headers in the usual system folders only, so on NixOS the build has to run in a
 container. This needs Docker; the binary runs on the host:
 
