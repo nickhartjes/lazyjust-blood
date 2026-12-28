@@ -3,15 +3,19 @@ image := "lazyjust-build"
 # Check, lint, test and build
 default: check lint test build
 
+# Download the packages in package.lock; the first time takes a while
+fetch:
+    blood pkg fetch
+
 # Type and ownership errors
-check:
+check: fetch
     blood check
 
-lint:
+lint: fetch
     blood lint
 
 # Every *_tests.blood file at once; some run real shells
-test:
+test: fetch
     #!/usr/bin/env bash
     set -uo pipefail
     logs=$(mktemp -d); trap 'rm -rf "$logs"' EXIT
@@ -29,7 +33,7 @@ test:
     exit $failed
 
 # The binary, in dist/
-build:
+build: fetch
     mkdir -p dist
     blood build lazyjust.main -o dist/lazyjust
 
