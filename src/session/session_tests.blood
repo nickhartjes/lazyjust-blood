@@ -3,25 +3,37 @@ namespace lazyjust.session
 priv fn text(b: std.bytes.Bytes) -> str { std.text.from_utf8_lossy(b.view_of()).clone() }
 
 test "shell words are quoted" {
-    assert shell_quote("foo") == "'foo'"
-    assert shell_quote("foo bar") == "'foo bar'"
-    assert shell_quote("it's") == "'it'\\''s'"
-    assert shell_quote("$$(evil)") == "'$$(evil)'"
-    assert shell_quote("") == "''"
-    assert shell_quote("a\nb") == "'a\nb'"
+    let sh = ShellKind.Posix
+    assert sh.quote("foo") == "'foo'" && sh.quote("foo bar") == "'foo bar'"
+    assert sh.quote("it's") == "'it'\\''s'"
+    assert sh.quote("$$(evil)") == "'$$(evil)'"
+    assert sh.quote("") == "''" && sh.quote("a\nb") == "'a\nb'"
+    let fish = ShellKind.Fish
+    assert fish.quote("it's") == "'it\\'s'"
+    // Left alone, the backslash would escape the closing quote.
+    assert fish.quote("a\\") == "'a\\\\'" && sh.quote("a\\") == "'a\\'"
 }
 
-test "the typed line runs the recipe and prints the marker" {
-    let marker = " ; printf '\\033]1337;LazyjustDone=%d\\007' $$?"
+test "shells are told apart by name" {
+    assert ShellKind.of("/run/current-system/sw/bin/zsh") is .Zsh && ShellKind.of("bash") is .Bash
+    assert ShellKind.of("/usr/bin/fish") is .Fish && ShellKind.of("/bin/sh") is .Posix
+}
+
+test "the typed line runs the recipe and prints the markers" {
     let start = "printf '\\033]1337;LazyjustStart\\007' ; "
-    assert prime_line("/p/Justfile", "build", []) == "${start}just --justfile '/p/Justfile' 'build'$marker"
-    assert prime_line("/p/Justfile", "build", ["a b", "x"]) == "${start}just --justfile '/p/Justfile' 'build' 'a b' 'x'$marker"
-    assert prime_line("/p/Justfile", "it's; rm -rf /", []).contains("'it'\\''s; rm -rf /'")
+    let done = " ; printf '\\033]1337;LazyjustDone=%d\\007' $$"
+    let args: Vec<str> = ["a b", "x"]
+    assert prime_line(.Posix, "/p/Justfile", "build", args) == "${start}just --justfile '/p/Justfile' 'build' 'a b' 'x'$done?"
+    assert prime_line(.Posix, "/p/Justfile", "it's; echo evil", []).contains("'it'\\''s; echo evil'")
+    let run = "${start}just --justfile '/p/justfile' 'hi'$done"
+    assert prime_line(.Bash, "/p/justfile", "hi", []) == "history -s -- 'just hi' ; $run?"
+    assert prime_line(.Zsh, "/p/justfile", "hi", []) == " print -rs -- 'just hi' ; $run?"
+    assert prime_line(.Fish, "/p/justfile", "hi", []) == " history append -- 'just hi' ; ${run}status"
 }
 
 test "the line shown is the one a person would type" {
-    assert shown_line("/p/Justfile", "build", ["a b", "x=1", ""]) == "just build 'a b' 'x=1' ''"
-    assert shown_line("/p/ci.just", "test", []) == "just --justfile ci.just test"
+    assert shown_line(.Posix, "/p/Justfile", "build", ["a b", "x=1", ""]) == "just build 'a b' 'x=1' ''"
+    assert shown_line(.Posix, "/p/ci.just", "test", []) == "just --justfile ci.just test"
 }
 
 test "the typed line is hidden, but not modes and queries" {
@@ -120,8 +132,9 @@ test "pruning removes old day folders and nothing else" {
 }
 
 /// Runs `recipe` of a small justfile under `shell` until it reports an exit code, then ends the
-/// session. Returns the code, the screen and the log.
-priv fn run_recipe(shell: str, recipe: str) -> (i32, str, str)
+/// session. A `shell` that is a script is saved as `name` first. Returns the code, the screen as it
+/// is after pressing the up arrow, and the log.
+priv fn run_recipe(shell: str, name: str, recipe: str) -> (i32, str, str)
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, pty.PtySys, std.os.Libc, std.sys.Env.TestControl }
     fails { std.sys.IoError, std.Malformed }
 {
@@ -131,7 +144,7 @@ priv fn run_recipe(shell: str, recipe: str) -> (i32, str, str)
     std.sys.write_text(justfile, "hi:\n\t@echo lazyjust-hello\nbad:\n\t@exit 3\n")?
     let program = shell.clone()
     if shell.starts_with("#!") {
-        program = tmp.join("shell.sh")?
+        program = tmp.join(name)?
         std.sys.close_quiet(move std.sys.Fs.open_mode_os(std.path.OsPath.from_str(program), .Append, 0o755)?)
         std.sys.write_text(program, shell)?
     }
@@ -154,6 +167,14 @@ priv fn run_recipe(shell: str, recipe: str) -> (i32, str, str)
         }
         std.sys.Clock.sleep(std.time.Duration { ns: 5000000 })
     }
+    // Long enough for the next prompt, and then for the line from the history.
+    for keys in ["", "\x1b[A"] {
+        m.write(1, keys)
+        for _ in 0..100 {
+            m.pump(mut events)
+            std.sys.Clock.sleep(std.time.Duration { ns: 5000000 })
+        }
+    }
     let screen = m.screens[0].term.format_plain(24)
     m.close()
     let logged = std.sys.Fs.read_text(log)?
@@ -162,12 +183,12 @@ priv fn run_recipe(shell: str, recipe: str) -> (i32, str, str)
 
 test "a recipe runs in a shell and reports its exit code" {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, pty.PtySys, std.os.Libc } {
-        let (code, screen, logged) = run_recipe("/bin/sh", "hi")?
+        let (code, screen, logged) = run_recipe("/bin/sh", "", "hi")?
         assert code == 0
         assert screen.contains("lazyjust-hello") && logged.contains("lazyjust-hello")
         assert !logged.contains("Lazyjust") && !screen.contains("Lazyjust")
         assert screen.contains("just hi\n")
-        let (code, _, _) = run_recipe("/bin/sh", "bad")?
+        let (code, _, _) = run_recipe("/bin/sh", "", "bad")?
         assert code == 3
     }
 }
@@ -193,14 +214,39 @@ exit 0
 
 test "output is not lost when the recipe never starts" {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, pty.PtySys, std.os.Libc } {
-        let (code, screen, _) = run_recipe(DEAF_SHELL, "hi")?
+        let (code, screen, _) = run_recipe(DEAF_SHELL, "shell.sh", "hi")?
         assert code == 0 && screen.contains("really? printf")
     }
 }
 
 test "a cursor query is answered, so the recipe still runs" {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, pty.PtySys, std.os.Libc } {
-        let (code, screen, _) = run_recipe(PROBE_SHELL, "hi")?
+        let (code, screen, _) = run_recipe(PROBE_SHELL, "shell.sh", "hi")?
         assert code == 0 && screen.contains("lazyjust-hello")
+    }
+}
+
+/// Starts the real shell without the user's own settings.
+priv fn clean_shell(path: str) -> str {
+    let home = "export HOME=$$(dirname \"$$0\")/home TERM=xterm EDITOR=\nunset ZDOTDIR XDG_CONFIG_HOME XDG_DATA_HOME HISTFILE VISUAL"
+    "#!/bin/sh\n$home\nmkdir -p \"$$HOME\"\ntouch \"$$HOME/.zshrc\"\nexec $path \"$$@\"\n"
+}
+
+test "bash, zsh and fish run recipes and remember a short line" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, pty.PtySys, std.os.Libc } {
+        for name in ["bash", "zsh", "fish"] {
+            let path = "/usr/bin/$name"
+            // CI installs all three; elsewhere, test the ones there are.
+            if !std.sys.Fs.exists(path)? { continue }
+            let (code, screen, _) = run_recipe(clean_shell(path), name, "hi")?
+            assert code == 0
+            let lines = [l.trim().clone() for l in std.text.lines(screen.trim())]
+            let at = lines.find_index({ l => l == "lazyjust-hello" }) ?? 0
+            assert at > 0 && lines[at - 1].ends_with("just hi")
+            assert lines[lines.len() - 1].ends_with(" just hi")
+            assert !screen.contains("Lazyjust")
+            let (code, _, _) = run_recipe(clean_shell(path), name, "bad")?
+            assert code == 3
+        }
     }
 }
