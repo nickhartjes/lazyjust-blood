@@ -86,7 +86,7 @@ and `.git`. It finds `justfile`, `Justfile`, `.justfile` and `*.just`.
 `set -g set-clipboard on` or `set -g allow-passthrough on`. The status bar shows the path either way.
 
 Sessions run in `$SHELL`: bash, zsh, fish, or another POSIX shell such as dash. In the first three,
-the up arrow brings back the plain `just` command. In zsh, `setopt hist_ignore_space` also keeps the
+the up arrow brings back the plain `just` command (fish needs version 4 for that). In zsh, `setopt hist_ignore_space` also keeps the
 longer line that lazyjust types out of the history.
 
 ## Configuration

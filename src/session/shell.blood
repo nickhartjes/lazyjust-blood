@@ -33,14 +33,15 @@ pub fn ShellKind.quote(kind: ShellKind, s: str) -> str {
 ///
 /// What goes before the first marker leaves `shown_line` in the shell's history rather than all of
 /// this. bash replaces the line it is running; zsh and fish add an entry, and forget a line that
-/// starts with a space (zsh only with `hist_ignore_space`).
+/// starts with a space (zsh only with `hist_ignore_space`). fish 3 cannot append; its `history`
+/// function would start a search instead, hence the builtin, which only fails.
 pub fn prime_line(kind: ShellKind, justfile: str, recipe: str, args: Vec<str>) -> str {
     let shown = kind.quote(shown_line(kind, justfile, recipe, args))
     let line: str = match kind {
         .Posix => "",
         .Bash => "history -s -- $shown ; ",
         .Zsh => " print -rs -- $shown ; ",
-        .Fish => " history append -- $shown ; ",
+        .Fish => " builtin history append -- $shown 2>/dev/null ; ",
     }
     line.push("printf '\\033]1337;LazyjustStart\\007' ; just --justfile ${kind.quote(justfile)} ${kind.quote(recipe)}")
     for a in args { line.push(" ${kind.quote(a)}") }

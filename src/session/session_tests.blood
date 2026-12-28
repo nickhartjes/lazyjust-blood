@@ -28,7 +28,7 @@ test "the typed line runs the recipe and prints the markers" {
     let run = "${start}just --justfile '/p/justfile' 'hi'$done"
     assert prime_line(.Bash, "/p/justfile", "hi", []) == "history -s -- 'just hi' ; $run?"
     assert prime_line(.Zsh, "/p/justfile", "hi", []) == " print -rs -- 'just hi' ; $run?"
-    assert prime_line(.Fish, "/p/justfile", "hi", []) == " history append -- 'just hi' ; ${run}status"
+    assert prime_line(.Fish, "/p/justfile", "hi", []) == " builtin history append -- 'just hi' 2>/dev/null ; ${run}status"
 }
 
 test "the line shown is the one a person would type" {
@@ -232,8 +232,16 @@ priv fn clean_shell(path: str) -> str {
     "#!/bin/sh\n$home\nmkdir -p \"$$HOME\"\ntouch \"$$HOME/.zshrc\"\nexec $path \"$$@\"\n"
 }
 
+/// fish 3 has no way to add to its history.
+priv fn is_fish_3(path: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(path)
+    std.sys.arg(mut cmd, "--version")
+    let out: Option<std.sys.Output> = (try std.sys.Process.run_status(cmd)).ok()
+    out is .Some(o) && o.stdout.contains("version 3.")
+}
+
 test "bash, zsh and fish run recipes and remember a short line" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, pty.PtySys, std.os.Libc } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Live, pty.PtySys, std.os.Libc } {
         for name in ["bash", "zsh", "fish"] {
             let path = "/usr/bin/$name"
             // CI installs all three; elsewhere, test the ones there are.
@@ -243,7 +251,7 @@ test "bash, zsh and fish run recipes and remember a short line" {
             let lines = [l.trim().clone() for l in std.text.lines(screen.trim())]
             let at = lines.find_index({ l => l == "lazyjust-hello" }) ?? 0
             assert at > 0 && lines[at - 1].ends_with("just hi")
-            assert lines[lines.len() - 1].ends_with(" just hi")
+            if name != "fish" || !is_fish_3(path) { assert lines[lines.len() - 1].ends_with(" just hi") }
             assert !screen.contains("Lazyjust")
             let (code, _, _) = run_recipe(clean_shell(path), name, "bad")?
             assert code == 3
