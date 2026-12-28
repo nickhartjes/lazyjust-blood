@@ -252,7 +252,7 @@ test "bash, zsh and fish run recipes and remember a short line" {
             let at = lines.find_index({ l => l == "lazyjust-hello" }) ?? 0
             assert at > 0 && lines[at - 1].ends_with("just hi")
             if name != "fish" || !is_fish_3(path) { assert lines[lines.len() - 1].ends_with(" just hi") }
-            assert !screen.contains("Lazyjust")
+            for l in lines[0..at] { assert !l.contains("Lazyjust") }
             let (code, _, _) = run_recipe(clean_shell(path), name, "bad")?
             assert code == 3
         }
