@@ -133,6 +133,8 @@ just test       # the tests alone
 just embed      # after changing anything in assets/
 ```
 
+CI runs the same recipes on every pull request and on `main`, and keeps the Linux binary for two weeks.
+
 | Folder | What is in it |
 |---|---|
 | `src/app` | The state and every change to it; no input or output |
