@@ -1,0 +1,44 @@
+/// The ordered rows behind the recipe list, before filtering.
+namespace lazyjust.app
+
+@derive(Copy, Eq, Show)
+pub enum RowRef {
+    /// A justfile heading; only `ListMode.All` has them.
+    Header { jf: u64 }
+    /// `jf` indexes `App.justfiles`, `recipe` that justfile's recipes.
+    Recipe { jf: u64, recipe: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct RecipePos {
+    pub jf: u64
+    pub recipe: u64
+}
+
+pub struct ListView { pub rows: Vec<RowRef> }
+
+pub fn ListView.build(justfiles: Vec<Justfile>, mode: ListMode, active: u64) -> ListView {
+    let rows: Vec<RowRef> = []
+    for jf in 0..justfiles.len() {
+        if mode is .Active && jf != active { continue }
+        let count = justfiles[jf].recipes.len()
+        if count == 0 { continue }
+        if mode is .All { rows.push(.Header(jf)) }
+        for recipe in 0..count { rows.push(.Recipe { jf, recipe }) }
+    }
+    ListView { rows }
+}
+
+/// The recipe rows in order, headings left out.
+pub fn ListView.positions(v: ListView) -> Vec<RecipePos> {
+    let out: Vec<RecipePos> = []
+    for row in v.rows {
+        if row is .Recipe { jf, recipe } { out.push(RecipePos { jf, recipe }) }
+    }
+    out
+}
+
+/// The `n`th recipe row, counting recipes only.
+pub fn ListView.recipe_at(v: ListView, n: u64) -> Option<RecipePos> {
+    v.positions().get_cloned(n)
+}

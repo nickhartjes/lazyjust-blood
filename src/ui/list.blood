@@ -1,0 +1,120 @@
+/// The recipe list.
+namespace lazyjust.ui
+
+/// Runs shown per recipe; older ones become a count.
+const MAX_RUN_MARKS: u64 = 3
+
+pub fn draw_list(mut g: terminal.Grid, r: Rect, app: lazyjust.app.App) {
+    let rows = list_rows(app, r.w)
+    draw_lines(mut g, r, rows.lines, scroll_to(rows.selected, rows.lines.len(), r.h))
+}
+
+pub struct ListRows {
+    pub lines: Vec<Vec<Span>>
+    /// The line the cursor is on.
+    pub selected: Option<u64>
+}
+
+pub fn list_rows(app: lazyjust.app.App, width: u64) -> ListRows {
+    let lines: Vec<Vec<Span>> = []
+    let selected: Option<u64> = .None
+    // Ungrouped recipes come first and need no heading there; a filter can move them down.
+    let heading: Option<str> = if app.list_mode is .All { .None } else { .Some("RECIPES") }
+    for i in 0..app.visible.len() {
+        let pos = app.visible[i]
+        let jf = app.justfiles[pos.jf]
+        let recipe = jf.recipes[pos.recipe]
+        let label = if app.list_mode is .All {
+            relative_to(jf.path, app.discovery_root)
+        } else {
+            std.text.ascii_upper_str(recipe.group ?? "RECIPES")
+        }
+        if heading != .Some(label.clone()) {
+            lines.push(heading_line(label, app.theme, width))
+            heading = .Some(label)
+        }
+        let is_cursor = i == app.list_cursor
+        if is_cursor { selected = .Some(lines.len()) }
+        lines.push(recipe_line(app, recipe, is_cursor, width))
+    }
+    ListRows { lines, selected }
+}
+
+/// How many lines to skip so that `selected` sits mid-view once the list is too long to fit.
+pub fn scroll_to(selected: Option<u64>, total: u64, height: u64) -> u64 {
+    let .Some(at) = selected else { return 0 }
+    if height == 0 || total <= height { return 0 }
+    std.num.min(lazyjust.app.sat_sub(at, height / 2), total - height)
+}
+
+priv fn heading_line(label: str, theme: lazyjust.theme.Theme, width: u64) -> Vec<Span> {
+    let title = " $label "
+    let rule = std.text.repeat("─", lazyjust.app.sat_sub(width, title.str_width()))
+    [span(title, ink(theme, theme.accent)), span(rule, ink(theme, theme.dim))]
+}
+
+priv fn recipe_line(app: lazyjust.app.App, recipe: lazyjust.app.Recipe, is_cursor: bool, width: u64) -> Vec<Span> {
+    let theme = app.theme
+    let glyphs = app.icon_style.glyphs()
+    let bg = if is_cursor { theme.highlight } else { theme.bg }
+    let dim = terminal.style_full(theme.dim, bg, terminal.ATTR_NONE)
+    let name = if is_cursor { selection(theme) } else { ink(theme, theme.fg) }
+    let icon = if is_cursor { glyphs.cursor } else { glyphs.unselected }
+    let out: Vec<Span> = [span(" $icon ", name), span(recipe.name, name)]
+
+    let shown: u64 = 0
+    for k in 0..recipe.runs.len() {
+        // Newest first.
+        let .Some(s) = app.session(recipe.runs[recipe.runs.len() - 1 - k]) else { continue }
+        if shown == MAX_RUN_MARKS {
+            out.push(span("  +${recipe.runs.len() - MAX_RUN_MARKS}", dim))
+            break
+        }
+        let (mark, color) = run_mark(s, glyphs, theme)
+        out.push(span("  ", dim))
+        out.push(span(mark, terminal.style_full(color, bg, terminal.ATTR_NONE)))
+        shown += 1
+    }
+
+    if !recipe.dependencies.is_empty() {
+        let room = lazyjust.app.sat_sub(width, spans_width(out) + 5)
+        let deps = shorten_end(std.text.join(recipe.dependencies, " · "), room)
+        if !deps.is_empty() { out.push(span("   → $deps", dim)) }
+    }
+    if is_cursor {
+        out.push(span(std.text.repeat(" ", lazyjust.app.sat_sub(width, spans_width(out))), name))
+    }
+    out
+}
+
+/// Finished runs fade once they have been looked at.
+priv fn run_mark(s: lazyjust.app.SessionMeta, glyphs: Glyphs, theme: lazyjust.theme.Theme) -> (str, terminal.Color) {
+    match s.status {
+        .Running => (glyphs.running.clone(), theme.running),
+        .ShellAfterExit(code) | .Exited(code) => {
+            if code == 0 {
+                ("✓", if s.unread { theme.success } else { theme.dim })
+            } else {
+                ("✗", if s.unread { theme.error } else { theme.dim })
+            }
+        },
+    }
+}
+
+/// `text`, cut to `room` columns with an ellipsis if it is longer.
+pub fn shorten_end(text: str, room: u64) -> str {
+    if text.str_width() <= room { return text.clone() }
+    if room == 0 { return "" }
+    let out = ""
+    let at: u64 = 0
+    let used: u64 = 0
+    while at < text.len() {
+        let cluster = text.cluster_at(at)
+        if used + cluster.width + 1 > room { break }
+        out.push(text[at..cluster.end])
+        used += cluster.width
+        at = cluster.end
+    }
+    out.push("…")
+    out
+}

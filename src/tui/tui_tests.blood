@@ -1,0 +1,107 @@
+/// Key presses against real shells, without a terminal.
+namespace lazyjust.tui
+
+priv fn app_with(path: str, move recipes: Vec<lazyjust.app.Recipe>) -> lazyjust.app.App {
+    lazyjust.app.App.start(lazyjust.app.App {
+        justfiles: [lazyjust.app.Justfile { path: path.clone(), recipes, groups: [] }],
+        theme: lazyjust.theme.default_theme(),
+        theme_name: "tokyo-night",
+        icon_style: .Round,
+    })
+}
+
+priv fn press(
+    mut app: lazyjust.app.App, mut mgr: lazyjust.session.Manager, cfg: lazyjust.config.Config, code: u32,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, pty.PtySys, std.os.Libc } {
+    on_key(mut app, mut mgr, cfg, pty.WinSize.new(20, 120), lazyjust.input.Key { code })
+}
+
+/// Serves the sessions until the first one's screen shows `text`, for at most 15 seconds.
+priv fn wait_for(mut app: lazyjust.app.App, mut mgr: lazyjust.session.Manager, text: str) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, pty.PtySys, std.os.Libc }
+{
+    let deadline = std.sys.Clock.now() + 15000000000
+    while std.sys.Clock.now() < deadline {
+        let events: Vec<lazyjust.session.Event> = []
+        mgr.pump(mut events)
+        on_events(mut app, events)
+        if mgr.screens[0].term.format_plain(20).contains(text) { return true }
+        std.sys.Clock.sleep(std.time.Duration { ns: 5000000 })
+    }
+    false
+}
+
+test "trailing empty arguments" {
+    let recipe = lazyjust.app.Recipe {
+        name: "r",
+        params: [
+            lazyjust.app.Param { name: "a" },
+            lazyjust.app.Param { name: "b", computed_default: true },
+            lazyjust.app.Param { name: "c", kind: .Variadic },
+        ],
+    }
+    assert arguments(recipe, ["1", "2", "3"]) == ["1", "2", "3"]
+    assert arguments(recipe, ["1", "", ""]) == ["1"]
+    // One in the middle has to stay, or the next would take its place.
+    assert arguments(recipe, ["1", "", "3"]) == ["1", "", "3"]
+    // `just` should be the one to complain about a missing value.
+    assert arguments(recipe, ["", "", ""]) == [""]
+}
+
+test "run, type, leave, kill, quit" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, pty.PtySys, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let justfile = tmp.join("justfile")?
+        std.sys.write_text(justfile, "greet who:\n\t@echo \"hello [{{who}}]\"\n")?
+        std.sys.Env.Test.set("SHELL", "/bin/sh")
+        let cfg = lazyjust.config.Config { state_dir: tmp.join("state")?, sessions_log_dir: tmp.join("logs")? }
+        let params: Vec<lazyjust.app.Param> = [lazyjust.app.Param { name: "who", default: .Some("a'") }]
+        let app = app_with(justfile, move [lazyjust.app.Recipe { name: "greet", params }])
+        let mgr = lazyjust.session.Manager.new()
+
+        assert press(mut app, mut mgr, cfg, lazyjust.input.KEY_ENTER)
+        assert app.mode is .ParamInput { .. }
+        on_paste(mut app, mut mgr, "b\nc")
+        assert press(mut app, mut mgr, cfg, lazyjust.input.KEY_ENTER)
+        assert app.mode is .Normal && app.sessions.len() == 1
+        let greeted = wait_for(mut app, mut mgr, "hello [a'b c]")
+
+        // Enter goes to the running session, where even q is typed into the shell.
+        let _ = press(mut app, mut mgr, cfg, lazyjust.input.KEY_ENTER)
+        let focused = app.focus is .Session && app.sessions.len() == 1
+        on_paste(mut app, mut mgr, "echo $$((40+2))")
+        let _ = press(mut app, mut mgr, cfg, 'q')
+        let _ = press(mut app, mut mgr, cfg, lazyjust.input.KEY_ENTER)
+        let typed = wait_for(mut app, mut mgr, "42q")
+
+        let _ = press(mut app, mut mgr, cfg, lazyjust.input.KEY_F12)
+        let asks = press(mut app, mut mgr, cfg, 'q') && app.mode is .Confirm { .. }
+        let _ = press(mut app, mut mgr, cfg, 'n')
+        let _ = press(mut app, mut mgr, cfg, 'K')
+        let _ = press(mut app, mut mgr, cfg, 'y')
+        let left = mgr.live_count()
+        let kept = mgr.screens.len()
+        let quits = !press(mut app, mut mgr, cfg, 'q')
+        mgr.close()
+
+        assert greeted && focused
+        assert typed
+        assert asks && left == 0 && kept == 1 && quits
+    }
+}
+
+test "stepping through runs starts at the one on show" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, pty.PtySys, std.os.Libc } {
+        let app = app_with("/p/justfile", move [lazyjust.app.Recipe { name: "a", runs: [1, 2, 3] }])
+        for id in [1u64, 2, 3] { app.sessions.push(lazyjust.app.SessionMeta { id, recipe_name: "a", status: .Exited(0) }) }
+        let mgr = lazyjust.session.Manager.new()
+        let cfg = lazyjust.config.Config { state_dir: "/p", sessions_log_dir: "/p" }
+        let _ = press(mut app, mut mgr, cfg, 'h')
+        let first = app.active_session
+        let _ = press(mut app, mut mgr, cfg, 'l')
+        let back = app.active_session
+        mgr.close()
+        assert first == .Some(2) && back == .Some(3)
+    }
+}

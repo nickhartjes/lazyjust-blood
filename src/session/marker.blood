@@ -1,0 +1,174 @@
+/// Finds lazyjust's own markers in pty output, and hides the command line that prints them.
+///
+/// `ESC ] 1337 ; LazyjustStart BEL` comes right before the recipe runs, and
+/// `ESC ] 1337 ; LazyjustDone=<code> BEL` right after it.
+namespace lazyjust.session
+
+priv const START: str = "\x1b]1337;LazyjustStart\x07"
+priv const DONE: str = "\x1b]1337;LazyjustDone="
+/// The longest code is `-2147483648`.
+priv const MAX_CODE_LEN: u64 = 11
+
+/// Removes markers from a byte stream. A marker cut in two by a read is put back together.
+pub struct Scanner {
+    priv held: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// While the shell echoes the typed line: what to show in its place.
+    priv stand_in: Option<str> = .None
+    /// The echo withheld so far.
+    priv echo: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub struct Scanned {
+    /// The input without its markers.
+    pub text: std.bytes.Bytes
+    pub codes: Vec<i32>
+}
+
+pub fn Scanner.new() -> Scanner { Scanner {} }
+
+/// Withholds what the shell prints from here to the start marker, and shows `stand_in` there.
+/// Mode changes and queries still get through: the shell and the screen have to agree on the
+/// first, and the shell may wait for an answer to the second.
+pub fn Scanner.hide_echo(mut s: Scanner, stand_in: str) { s.stand_in = .Some(stand_in.clone()) }
+
+pub fn Scanner.is_hiding(s: Scanner) -> bool { s.stand_in is .Some(_) }
+
+/// Stops withholding and returns what was withheld, for a shell that never got to the marker.
+pub fn Scanner.reveal(mut s: Scanner) -> std.bytes.Bytes {
+    s.stand_in = .None
+    std.mem.replace(mut s.echo, std.bytes.Bytes.new())
+}
+
+/// Takes the next chunk. Bytes that may be the start of a marker wait for the next call.
+pub fn Scanner.scan(mut s: Scanner, chunk: [u8]) -> Scanned {
+    let input = std.mem.replace(mut s.held, std.bytes.Bytes.new())
+    input.push_bytes(chunk)
+    let out = Scanned { text: std.bytes.Bytes.new(), codes: [] }
+    let bytes: [u8] = input.view_of()
+    let i: u64 = 0
+    while i < bytes.len() {
+        let hiding = s.is_hiding()
+        if bytes[i] != 0x1b {
+            if hiding { s.echo.push_byte(bytes[i]) } else { out.text.push_byte(bytes[i]) }
+            i += 1
+            continue
+        }
+        match marker_at(bytes[i..]) {
+            .Started { len } => {
+                if s.stand_in is .Some(line) { out.text.push_bytes("\x1b[0m$line\r\n") }
+                let _ = s.reveal()
+                i += len
+            },
+            .Finished { code, len } => {
+                out.codes.push(code)
+                i += len
+            },
+            .Partial => {
+                s.held.push_bytes(bytes[i..])
+                return out
+            },
+            .No => {
+                if !hiding {
+                    out.text.push_byte(bytes[i])
+                    i += 1
+                    continue
+                }
+                let .Some(len) = sequence_len(bytes[i..]) else {
+                    s.held.push_bytes(bytes[i..])
+                    return out
+                }
+                let sequence = bytes[i..i + len]
+                if draws(sequence) { s.echo.push_bytes(sequence) } else { out.text.push_bytes(sequence) }
+                i += len
+            },
+        }
+    }
+    out
+}
+
+/// What is still waiting, once no more input will come.
+pub fn Scanner.finish(mut s: Scanner) -> std.bytes.Bytes {
+    let rest = s.reveal()
+    let held = std.mem.replace(mut s.held, std.bytes.Bytes.new())
+    rest.push_bytes(held.view_of())
+    rest
+}
+
+@derive(Copy)
+priv enum Match {
+    Started { len: u64 }
+    Finished { code: i32, len: u64 }
+    /// Everything so far fits a marker, but it is not complete.
+    Partial
+    No
+}
+
+priv fn marker_at(b: [u8]) -> Match {
+    let start: [u8] = START
+    let done: [u8] = DONE
+    let same = common_prefix(b, start)
+    if same == start.len() { return .Started { len: same } }
+    if same == b.len() { return .Partial }
+    let same = common_prefix(b, done)
+    if same == b.len() { return .Partial }
+    if same < done.len() { return .No }
+
+    let end = done.len()
+    while end < b.len() && b[end] != 0x07 {
+        let digit = (b[end] >= '0' && b[end] <= '9') || (b[end] == '-' && end == done.len())
+        if !digit || end - done.len() >= MAX_CODE_LEN { return .No }
+        end += 1
+    }
+    if end == b.len() { return .Partial }
+    let digits = std.text.from_utf8_lossy(b[done.len()..end])
+    let code: Option<i64> = (try std.num.parse_i64(digits)).ok()
+    if code is .Some(n) && n >= -2147483648 && n <= 2147483647 {
+        .Finished { code: n.to_i32(), len: end + 1 }
+    } else {
+        .No
+    }
+}
+
+priv fn common_prefix(a: [u8], b: [u8]) -> u64 {
+    let n: u64 = 0
+    while n < a.len() && n < b.len() && a[n] == b[n] { n += 1 }
+    n
+}
+
+/// The length of the escape sequence `b` starts with, or nothing if it is not complete.
+priv fn sequence_len(b: [u8]) -> Option<u64> {
+    if b.len() < 2 { return .None }
+    let i: u64 = 2
+    if b[1] == '[' {
+        while i < b.len() && b[i] >= 0x20 && b[i] < 0x40 { i += 1 }
+        return if i < b.len() { .Some(i + 1) } else { .None }
+    }
+    if is_string_start(b[1]) {
+        while i < b.len() {
+            if b[i] == 0x07 { return .Some(i + 1) }
+            if b[i] == 0x1b {
+                if i + 1 == b.len() { return .None }
+                // Anything but `ESC \` cuts the string short and starts a sequence of its own.
+                return .Some(if b[i + 1] == 0x5c { i + 2 } else { i })
+            }
+            i += 1
+        }
+        return .None
+    }
+    i = 1
+    while i < b.len() && b[i] >= 0x20 && b[i] < 0x30 { i += 1 }
+    if i < b.len() { .Some(i + 1) } else { .None }
+}
+
+/// OSC, DCS, APC, PM and SOS: sequences that carry text up to a terminator.
+priv fn is_string_start(b: u8) -> bool { b == ']' || b == 'P' || b == '_' || b == '^' || b == 'X' }
+
+/// Whether a complete sequence is part of drawing the line, rather than a mode or a query.
+priv fn draws(sequence: [u8]) -> bool {
+    let last = sequence[sequence.len() - 1]
+    if sequence[1] != '[' { return !(is_string_start(sequence[1]) || last == '=' || last == '>') }
+    // `<`, `=`, `>` and `?` mark private sequences; plain `m` and `u` are colours and the cursor.
+    let private = sequence[2] >= 0x3c && sequence[2] <= 0x3f
+    let mode_or_query = last == 'h' || last == 'l' || last == 'n' || last == 'c' || last == 'q' || last == 'p'
+    !(mode_or_query || (private && (last == 'm' || last == 'u')))
+}

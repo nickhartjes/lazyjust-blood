@@ -1,0 +1,120 @@
+/// Colour themes: thirteen named colours read from TOML, bundled or from the user's theme folder.
+namespace lazyjust.theme
+
+pub const DEFAULT_NAME: str = "tokyo-night"
+
+@derive(Eq)
+pub struct Theme {
+    pub name: str
+    pub bg: terminal.Color
+    pub fg: terminal.Color
+    pub dim: terminal.Color
+    pub accent: terminal.Color
+    pub highlight: terminal.Color
+    pub selected_fg: terminal.Color
+    pub success: terminal.Color
+    pub warn: terminal.Color
+    pub error: terminal.Color
+    pub running: terminal.Color
+    pub info: terminal.Color
+    pub badge_bg: terminal.Color
+    pub badge_fg: terminal.Color
+}
+
+/// Why a theme file was refused.
+@derive(Eq, Show)
+pub enum ThemeError {
+    Toml { line: u64, why: str }
+    Missing { key: str }
+    BadColor { text: str }
+}
+
+pub fn ThemeError.message(e: ThemeError) -> str {
+    match e {
+        .Toml { line, why } => "theme parse error: line $line: $why",
+        .Missing(key) => "theme parse error: missing field `$key`",
+        .BadColor(text) => "invalid color \"$text\": expected #rrggbb, a named color, or a 0-255 index",
+    }
+}
+
+pub fn parse_theme(text: str) -> Theme fails { ThemeError } {
+    let doc = toml.parse(text) catch { toml.Error { line, msg, .. } => fail ThemeError.Toml { line, why: msg } }
+    Theme {
+        name: field(doc, "name")?,
+        bg: color_field(doc, "bg")?,
+        fg: color_field(doc, "fg")?,
+        dim: color_field(doc, "dim")?,
+        accent: color_field(doc, "accent")?,
+        highlight: color_field(doc, "highlight")?,
+        selected_fg: color_field(doc, "selected_fg")?,
+        success: color_field(doc, "success")?,
+        warn: color_field(doc, "warn")?,
+        error: color_field(doc, "error")?,
+        running: color_field(doc, "running")?,
+        info: color_field(doc, "info")?,
+        badge_bg: color_field(doc, "badge_bg")?,
+        badge_fg: color_field(doc, "badge_fg")?,
+    }
+}
+
+priv fn field(doc: toml.Value, key: str) -> str fails { ThemeError } {
+    let .Some(text) = doc.get_str(key) else { fail ThemeError.Missing(key.clone()) }
+    text
+}
+
+priv fn color_field(doc: toml.Value, key: str) -> terminal.Color fails { ThemeError } {
+    parse_color(field(doc, key)?)?
+}
+
+/// Reads `#rrggbb`, a palette index from 0 to 255, or a colour name such as `light_blue`.
+pub fn parse_color(text: str) -> terminal.Color fails { ThemeError } {
+    let t = text.trim()
+    if (try std.num.parse_u64(t)).ok() is .Some(n) && n <= 255 { return terminal.palette(n.to_u8()) }
+    if t.starts_with("#") {
+        let digits: [u8] = t
+        if digits.len() != 7 { fail ThemeError.BadColor(text.clone()) }
+        let rgb: u32 = 0
+        for d in digits[1..] {
+            let .Some(v) = hex_digit(d) else { fail ThemeError.BadColor(text.clone()) }
+            rgb = rgb * 16 + v
+        }
+        return terminal.hex_color(rgb)
+    }
+    let .Some(index) = named_color(std.text.ascii_lower_str(t)) else { fail ThemeError.BadColor(text.clone()) }
+    terminal.ansi(index)
+}
+
+priv fn hex_digit(d: u8) -> Option<u32> {
+    if d >= '0' && d <= '9' {
+        .Some((d - '0').to_u32())
+    } else if d >= 'a' && d <= 'f' {
+        .Some((d - 'a').to_u32() + 10)
+    } else if d >= 'A' && d <= 'F' {
+        .Some((d - 'A').to_u32() + 10)
+    } else {
+        .None
+    }
+}
+
+/// The ANSI index of a colour name; `light_` and `bright_` mean the same.
+priv fn named_color(name: str) -> Option<u8> {
+    match name {
+        "black" => .Some(0),
+        "red" => .Some(1),
+        "green" => .Some(2),
+        "yellow" => .Some(3),
+        "blue" => .Some(4),
+        "magenta" => .Some(5),
+        "cyan" => .Some(6),
+        "gray" | "grey" => .Some(7),
+        "dark_gray" | "darkgray" | "dark_grey" | "darkgrey" => .Some(8),
+        "light_red" | "lightred" | "bright_red" | "brightred" => .Some(9),
+        "light_green" | "lightgreen" | "bright_green" | "brightgreen" => .Some(10),
+        "light_yellow" | "lightyellow" | "bright_yellow" | "brightyellow" => .Some(11),
+        "light_blue" | "lightblue" | "bright_blue" | "brightblue" => .Some(12),
+        "light_magenta" | "lightmagenta" | "bright_magenta" | "brightmagenta" => .Some(13),
+        "light_cyan" | "lightcyan" | "bright_cyan" | "brightcyan" => .Some(14),
+        "white" => .Some(15),
+        _ => .None,
+    }
+}

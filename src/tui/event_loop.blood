@@ -1,0 +1,134 @@
+/// Owns the terminal: waits for keys and session output, and redraws.
+namespace lazyjust.tui
+
+const MS: u64 = 1000000
+/// How long a message stays in the status bar.
+const MESSAGE_NS: u64 = 3000000000
+/// The longest wait while more sessions are open than one poll can watch.
+const UNWATCHED_NS: u64 = 50000000
+const READ_LEN: u64 = 65536
+
+/// Runs until the user quits. False when standard input and output are not a terminal.
+pub fn run(move app: lazyjust.app.App, cfg: lazyjust.config.Config, log_warnings: bool) -> bool
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Clock,
+        pty.PtySys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup,
+    }
+{
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false })
+    if !host.is_tty() {
+        let _ = host.close()
+        return false
+    }
+    let window = host.size()
+    let screen = terminal.Screen.from_caps(terminal.caps_from_env(), .Dark, window.ws_col, window.ws_row)
+    screen.keys_from_host(host)
+
+    let mgr = lazyjust.session.Manager.new()
+    let events: Vec<lazyjust.session.Event> = []
+    let input = Vec.filled(READ_LEN, 0u8)
+    let throttle = cfg.render_throttle_ms * MS
+    let tick = cfg.tick_interval_ms * MS
+    let next_tick = std.sys.Clock.now() + tick
+    let last_draw: u64 = 0
+    let message_until: u64 = 0
+    let revision: u64 = 0
+    let dirty = true
+    let size = pane_size(app, screen)
+
+    let running = true
+    while running {
+        // Resizing the window and moving the split both change the room sessions have.
+        let room = pane_size(app, screen)
+        if room != size {
+            size = room
+            mgr.resize(size)
+        }
+
+        let now = std.sys.Clock.now()
+        let frame: u64 = 0
+        if dirty && now >= last_draw + throttle {
+            lazyjust.ui.draw(mut screen.grid, app, mgr.screens, now)
+            revision += 1
+            frame = screen.present(revision)
+            last_draw = now
+            dirty = false
+        }
+        if !host.show(mut screen, frame) { break }
+        if app.clipboard is .Some(text) {
+            let _ = host.write(terminal.clip_seq_for(text, screen.caps.mux))
+            // The line above goes past tmux to the terminal around it; this one is for tmux itself.
+            // Which of the two gets through depends on its settings.
+            if !(screen.caps.mux is .None) { let _ = host.write(terminal.clip_seq(text)) }
+            app.clipboard = .None
+        }
+        if log_warnings { let _ = try write_app_log(cfg.state_dir, app.warnings) }
+        app.warnings.clear()
+
+        let wake = next_tick
+        if dirty { wake = std.num.min(wake, last_draw + throttle) }
+        if mgr.next_due_ns() is .Some(at) { wake = std.num.min(wake, at) }
+        wait(mgr, screen.wait_deadline(wake))
+
+        // One read a turn; the poll returns at once if there is more. An empty one still counts,
+        // since that is how a lone Esc is told apart from the start of a longer key.
+        let n = host.read(std.perf.now_ns(), mut input)
+        if n < 0 { break }
+        screen.keys_from_host(host)
+        while running {
+            let event = screen.read_event(input[0..n.to_u64()])
+            match event {
+                .None => break,
+                .Key { code, mods, kind, .. } => {
+                    if kind == terminal.KEY_RELEASE { continue }
+                    app.status_message = .None
+                    running = on_key(mut app, mut mgr, cfg, size, lazyjust.input.Key { code, mods })
+                    if app.status_message is .Some(_) { message_until = std.sys.Clock.now() + MESSAGE_NS }
+                    dirty = true
+                },
+                .Paste(at) => {
+                    let text = std.text.from_utf8_lossy(screen.rx.view_span(at)).clone()
+                    on_paste(mut app, mut mgr, text)
+                    dirty = true
+                },
+                .Resize { .. } => dirty = true,
+                _ => {},
+            }
+        }
+
+        events.clear()
+        mgr.pump(mut events)
+        let at = std.sys.Clock.now()
+        if at >= next_tick {
+            next_tick = at + tick
+            mgr.reap(mut events)
+            if app.status_message is .Some(_) && at >= message_until {
+                app.status_message = .None
+                dirty = true
+            }
+            // Keeps the running time current.
+            if app.has_live_sessions() { dirty = true }
+        }
+        if !events.is_empty() {
+            on_events(mut app, events)
+            dirty = true
+        }
+    }
+    let _ = host.close()
+    mgr.close()
+    true
+}
+
+priv fn pane_size(app: lazyjust.app.App, screen: terminal.Screen) -> pty.WinSize {
+    lazyjust.ui.session_size(lazyjust.ui.layout(screen.grid.cols, screen.grid.rows, app.split_ratio))
+}
+
+/// Sleeps until a key, session output, a signal such as a window resize, or `deadline`.
+priv fn wait(mgr: lazyjust.session.Manager, deadline: u64) needs { std.sys.Clock, std.os.Libc } {
+    let batch = std.os.poll_batch(0, std.os.POLLIN)
+    let used = mgr.poll_into(mut batch, 1)
+    let left = lazyjust.app.sat_sub(deadline, std.sys.Clock.now())
+    if mgr.live_count() > used - 1 { left = std.num.min(left, UNWATCHED_NS) }
+    // Rounded up, so that a deadline under a millisecond away does not spin.
+    let _ = try std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(used), ((left + MS - 1) / MS).to_i32())
+}

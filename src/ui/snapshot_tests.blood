@@ -1,0 +1,208 @@
+/// Compares whole screens with the ones the Rust version of lazyjust drew: every character, its
+/// colours and its weight. Files are in tests/snapshots.
+namespace lazyjust.ui
+
+priv fn recipe(name: str, group: Option<str>, doc: Option<str>, command: str) -> lazyjust.app.Recipe {
+    lazyjust.app.Recipe { name: name.clone(), group: group.clone(), doc: doc.clone(), command_preview: command.clone() }
+}
+
+priv fn sample_justfile() -> lazyjust.app.Justfile {
+    lazyjust.app.Justfile {
+        path: "./justfile",
+        recipes: [
+            recipe("build", .Some("ci"), .Some("Build release"), "cargo build --release"),
+            recipe("test", .Some("ci"), .None, "cargo test"),
+        ],
+        groups: ["ci"],
+    }
+}
+
+priv fn sample_app(justfile: lazyjust.app.Justfile, theme_name: str, icon_style: IconStyle) -> lazyjust.app.App {
+    let theme = lazyjust.theme.builtin(theme_name) ?? lazyjust.theme.default_theme()
+    lazyjust.app.App.start(lazyjust.app.App {
+        justfiles: [justfile.clone()], theme, theme_name: theme_name.clone(), icon_style,
+    })
+}
+
+priv fn default_app() -> lazyjust.app.App { sample_app(sample_justfile(), "tokyo-night", .Round) }
+
+priv fn with_errors(move app: lazyjust.app.App) -> lazyjust.app.App {
+    app.startup_errors = [
+        lazyjust.app.LoadError { path: "./justfile", message: "syntax error on line 3" },
+        lazyjust.app.LoadError { path: "./other.justfile", message: "unknown recipe: foo" },
+    ]
+    app
+}
+
+priv fn with_deps() -> lazyjust.app.Justfile {
+    let jf = sample_justfile()
+    jf.recipes[1].dependencies = ["fmt", "lint"]
+    jf
+}
+
+priv fn with_session(move app: lazyjust.app.App, status: lazyjust.app.Status) -> lazyjust.app.App {
+    app.justfiles[0].recipes[0].runs.push(1)
+    app.sessions.push(lazyjust.app.SessionMeta { id: 1, recipe_name: "build", status, unread: false, pid: .Some(12345) })
+    app.active_session = .Some(1)
+    app
+}
+
+/// What the Rust test wrote for a colour.
+priv fn color_text(c: terminal.Color) -> str {
+    match c {
+        .Default => "Reset",
+        .Ansi(i) => match i {
+            0 => "Black", 1 => "Red", 2 => "Green", 3 => "Yellow", 4 => "Blue", 5 => "Magenta", 6 => "Cyan",
+            7 => "Gray", 8 => "DarkGray", 9 => "LightRed", 10 => "LightGreen", 11 => "LightYellow",
+            12 => "LightBlue", 13 => "LightMagenta", 14 => "LightCyan", _ => "White",
+        },
+        .Palette(i) => "Indexed($i)",
+        .Rgb { r, g, b } => "Rgb($r, $g, $b)",
+    }
+}
+
+priv fn draw_text(app: lazyjust.app.App, cols: u64, rows: u64) -> str {
+    let g = terminal.new_grid(cols, rows)
+    draw(mut g, app, [], 0)
+    let symbols = ""
+    let styled = ""
+    for y in 0..rows {
+        for x in 0..cols {
+            let text = terminal.cell_text(g, x, y)
+            symbols.push(text)
+            if text.trim().is_empty() { continue }
+            let s = terminal.cell_style(g, x, y)
+            let weight = if terminal.attr_has(s.attr, terminal.ATTR_BOLD) { "BOLD" } else { "NONE" }
+            styled.push("($x,$y) \"$text\" fg=${color_text(s.fg)} bg=${color_text(s.bg)} mod=$weight\n")
+        }
+        symbols.push("\n")
+    }
+    "$symbols\n--- styled cells ---\n$styled"
+}
+
+/// Fails with the first line that differs.
+priv fn check_screen(name: str, app: lazyjust.app.App, cols: u64, rows: u64)
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let want = std.text.lines(std.sys.Fs.read_text("tests/snapshots/snapshots__$name.snap")?)
+    let got = std.text.lines(draw_text(app, cols, rows))
+    // The file starts with a header of four lines.
+    assert want.len() == got.len() + 4
+    for i in 0..got.len() {
+        if got[i] != want[i + 4] {
+            std.sys.Stdio.eprintln("$name, line ${i + 5}\n  want ${want[i + 4]}\n  got  ${got[i]}")
+        }
+        assert got[i] == want[i + 4]
+    }
+}
+
+test "initial view" {
+    provide { std.sys.Host } {
+        check_screen("initial_tokyo_night", default_app(), 80, 24)?
+        check_screen("initial_mono_amber", sample_app(sample_justfile(), "mono-amber", .Round), 80, 24)?
+    }
+}
+
+test "load errors in the top bar" {
+    provide { std.sys.Host } {
+        check_screen("with_errors_tokyo_night", with_errors(default_app()), 80, 24)?
+        check_screen("with_errors_mono_amber", with_errors(sample_app(sample_justfile(), "mono-amber", .Round)), 80, 24)?
+    }
+}
+
+test "dependencies in the list" {
+    provide { std.sys.Host } {
+        check_screen("list_with_deps_tokyo_night", sample_app(with_deps(), "tokyo-night", .Round), 80, 24)?
+        check_screen("list_with_deps_mono_amber", sample_app(with_deps(), "mono-amber", .Round), 80, 24)?
+    }
+}
+
+test "recipes without a group" {
+    let jf = lazyjust.app.Justfile {
+        path: "./justfile",
+        recipes: [
+            recipe("build", .None, .Some("Build release"), "cargo build --release"),
+            recipe("test", .None, .None, "cargo test"),
+            recipe("fmt", .None, .Some("Format code"), "cargo fmt"),
+        ],
+        groups: [],
+    }
+    provide { std.sys.Host } {
+        check_screen("ungrouped_tokyo_night", sample_app(jf, "tokyo-night", .Round), 80, 24)?
+    }
+}
+
+test "session marks in the list" {
+    provide { std.sys.Host } {
+        check_screen("session_running_tokyo_night", with_session(default_app(), .Running), 80, 24)?
+        check_screen("session_running_mono_amber", with_session(sample_app(sample_justfile(), "mono-amber", .Round), .Running), 80, 24)?
+        check_screen("session_exited_fail_tokyo_night", with_session(default_app(), .Exited(1)), 80, 24)?
+    }
+}
+
+test "filtering" {
+    let app = default_app()
+    app.mode = .FilterInput
+    app.filter = "bu"
+    app.refilter()
+    provide { std.sys.Host } {
+        check_screen("filter_mode_tokyo_night", app, 80, 24)?
+    }
+}
+
+test "help modal" {
+    let app = default_app()
+    app.mode = .Help { scroll: 0, origin: .ListFocus }
+    provide { std.sys.Host } {
+        check_screen("help_modal_tokyo_night", app, 80, 24)?
+    }
+}
+
+test "errors modal" {
+    let app = with_errors(default_app())
+    app.mode = .ErrorsList
+    provide { std.sys.Host } {
+        check_screen("errors_modal_tokyo_night", app, 80, 24)?
+    }
+}
+
+test "theme picker" {
+    let app = default_app()
+    app.mode = .ThemePicker { original_name: "tokyo-night", highlighted: 0, names: ["tokyo-night", "mono-amber"] }
+    provide { std.sys.Host } {
+        check_screen("theme_picker_tokyo_night", app, 80, 24)?
+    }
+}
+
+test "parameter modal" {
+    let jf = sample_justfile()
+    jf.recipes[0].params = [lazyjust.app.Param { name: "target", default: .Some("x86_64") }]
+    let app = sample_app(jf, "tokyo-night", .Round)
+    app.mode = .ParamInput { row: 0, values: ["x86_64"], cursor: 0 }
+    provide { std.sys.Host } {
+        check_screen("param_input_tokyo_night", app, 80, 24)?
+    }
+}
+
+test "confirm modal" {
+    let app = with_session(default_app(), .Running)
+    app.mode = .Confirm { prompt: "kill session?", on_accept: .KillSession(1) }
+    provide { std.sys.Host } {
+        check_screen("confirm_modal_tokyo_night", app, 80, 24)?
+    }
+}
+
+test "other icon styles" {
+    provide { std.sys.Host } {
+        check_screen("list_ascii_tokyo_night", sample_app(sample_justfile(), "tokyo-night", .Ascii), 80, 24)?
+        check_screen("list_none_tokyo_night", sample_app(sample_justfile(), "tokyo-night", .None), 80, 24)?
+    }
+}
+
+test "small and wide terminals" {
+    provide { std.sys.Host } {
+        check_screen("small_40x10_tokyo_night", default_app(), 40, 10)?
+        check_screen("wide_160x50_tokyo_night", default_app(), 160, 50)?
+    }
+}

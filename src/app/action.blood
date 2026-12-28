@@ -1,0 +1,74 @@
+/// Everything the user or a session can ask the app to do.
+namespace lazyjust.app
+
+@derive(Eq, Show)
+pub enum Action {
+    RequestQuit
+    /// Accept whatever the confirm modal asks.
+    AcceptConfirm
+    CancelConfirm
+
+    CursorUp
+    CursorDown
+
+    EnterFilter
+    FilterText { text: str }
+    FilterBackspace
+    CommitFilter
+    CancelFilter
+
+    OpenDropdown
+    DropdownCursorUp
+    DropdownCursorDown
+    DropdownText { text: str }
+    DropdownBackspace
+    SelectDropdown
+    CancelDropdown
+
+    RunHighlighted { force_new: bool }
+    CycleHistoryPrev
+    CycleHistoryNext
+
+    ParamText { text: str }
+    ParamBackspace
+    ParamNext
+    ParamCommit
+    CancelParam
+
+    FocusNextSession
+    FocusPrevSession
+    FocusList
+    CycleFocus
+    RequestKillSession
+    RequestCloseSession
+    KillSession { id: u64 }
+    CloseSession { id: u64 }
+    CopyLogPath
+
+    GrowLeftPane
+    ShrinkLeftPane
+    ResetSplit
+
+    OpenHelp
+    CloseHelp
+    HelpScrollUp { lines: u64 }
+    HelpScrollDown { lines: u64 }
+    HelpScrollHome
+    HelpScrollEnd
+
+    OpenErrors
+    CloseErrors
+
+    SessionExited { id: u64, code: i32 }
+    RecipeExited { id: u64, code: i32 }
+    MarkUnread { id: u64 }
+    MarkRead { id: u64 }
+
+    SetListMode { mode: ListMode }
+
+    OpenThemePicker
+    PickerDown
+    PickerUp
+    PickerConfirm
+    PickerCancel
+}

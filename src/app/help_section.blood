@@ -1,0 +1,18 @@
+/// Which part of the help text describes what the user is doing right now.
+namespace lazyjust.app
+
+@derive(Copy, Eq, Show)
+pub enum SectionId { ListFocus, SessionFocus, Filter, Dropdown, Param, Confirm, Errors, HelpItself }
+
+pub fn active_section(app: App) -> SectionId {
+    match app.mode {
+        .Help { .. } => .HelpItself,
+        .FilterInput => .Filter,
+        .Dropdown { .. } => .Dropdown,
+        .ParamInput { .. } => .Param,
+        .Confirm { .. } => .Confirm,
+        .ErrorsList => .Errors,
+        .ThemePicker { .. } => .ListFocus,
+        .Normal => if app.focus is .Session { .SessionFocus } else { .ListFocus },
+    }
+}

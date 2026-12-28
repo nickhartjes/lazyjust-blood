@@ -1,0 +1,30 @@
+namespace lazyjust.input
+
+priv fn sent(k: Key, setup: str) -> str {
+    let term = vt.Terminal.with_config(vt.Config {
+        size: vt.GridSize { rows: 5, cols: 20 }, scrollback: .Lines(10), color_scheme: .Dark,
+    })
+    term.feed(setup)
+    (encode_key(k, term).to_str() ?? "?").clone()
+}
+
+test "typing" {
+    assert sent(Key { code: 'a' }, "") == "a"
+    assert sent(Key { code: 'A', mods: terminal.MOD_SHIFT }, "") == "A"
+    assert sent(Key { code: 0xe9 }, "") == "é"
+    assert sent(Key { code: 'c', mods: terminal.MOD_CTRL }, "") == "\x03"
+    assert sent(Key { code: 'b', mods: terminal.MOD_ALT }, "") == "\x1bb"
+}
+
+test "special keys" {
+    assert sent(Key { code: KEY_ENTER }, "") == "\r" && sent(Key { code: KEY_TAB }, "") == "\t"
+    assert sent(Key { code: KEY_BACKSPACE }, "") == "\x7f" && sent(Key { code: KEY_ESCAPE }, "") == "\x1b"
+    assert sent(Key { code: KEY_DELETE }, "") == "\x1b[3~"
+    assert sent(Key { code: KEY_F1 + 4 }, "") == "\x1b[15~"
+    assert sent(Key { code: KEY_RIGHT, mods: terminal.MOD_CTRL }, "") == "\x1b[1;5C"
+}
+
+test "arrows follow the program's cursor-key mode" {
+    assert sent(Key { code: KEY_UP }, "") == "\x1b[A"
+    assert sent(Key { code: KEY_UP }, "\x1b[?1h") == "\x1bOA"
+}

@@ -1,0 +1,103 @@
+/// Draws the whole screen from the app state. Reads nothing else and changes nothing.
+namespace lazyjust.ui
+
+pub const MIN_COLS: u64 = 40
+pub const MIN_ROWS: u64 = 10
+const MIN_LEFT: u64 = 28
+const MIN_RIGHT: u64 = 48
+
+pub struct Panes {
+    pub top_bar: Rect
+    pub list: Rect
+    pub right: Rect
+    pub status: Rect
+}
+
+/// Splits the screen. When it is too narrow for both panes, the list gives way.
+pub fn layout(cols: u64, rows: u64, split_ratio: f64) -> Panes {
+    let body = lazyjust.app.sat_sub(rows, 2)
+    let left = std.num.max((split_ratio * cols.to_f64() + 0.5).to_u64(), MIN_LEFT)
+    if left + MIN_RIGHT > cols { left = lazyjust.app.sat_sub(cols, MIN_RIGHT) }
+    Panes {
+        top_bar: Rect { x: 0, y: 0, w: cols, h: 1 },
+        list: Rect { x: 0, y: 1, w: left, h: body },
+        right: Rect { x: left, y: 1, w: cols - left, h: body },
+        status: Rect { x: 0, y: rows - 1, w: cols, h: 1 },
+    }
+}
+
+/// The rows and columns a session's screen gets: the right pane without its frame, the status
+/// line and the blank row under it, and the scrollbar.
+pub fn session_size(panes: Panes) -> pty.WinSize {
+    let rows = std.num.max(lazyjust.app.sat_sub(panes.right.h, 4), 1)
+    let cols = std.num.max(lazyjust.app.sat_sub(panes.right.w, 3), 1)
+    pty.WinSize.new(rows.to_u16(), cols.to_u16())
+}
+
+/// The session the right pane shows. From the list that is a run of the selected recipe: the one
+/// picked with `h`/`l`, or else the latest.
+pub fn shown_session(app: lazyjust.app.App) -> Option<u64> {
+    if app.focus is .Session { return app.active_session }
+    let .Some(recipe) = app.recipe_at_cursor() else { return .None }
+    if recipe.runs.is_empty() { return .None }
+    if app.active_session is .Some(id) && recipe.runs.contains(id) { return .Some(id) }
+    .Some(recipe.runs[recipe.runs.len() - 1])
+}
+
+pub fn draw(mut g: terminal.Grid, app: lazyjust.app.App, screens: Vec<lazyjust.session.Screen>, now_ns: u64) {
+    let theme = app.theme
+    let screen = Rect { x: 0, y: 0, w: g.cols, h: g.rows }
+    terminal.hide_cursor(mut g)
+    fill(mut g, screen, ink(theme, theme.fg))
+    if screen.w < MIN_COLS || screen.h < MIN_ROWS {
+        draw_centered(mut g, screen, screen.h / 2, "Terminal too small — need at least $MIN_COLS×$MIN_ROWS.", theme.dim, theme)
+        return
+    }
+    if app.justfiles.is_empty() {
+        draw_centered(mut g, screen, 0, "No justfiles found.", theme.fg, theme)
+        draw_centered(mut g, screen, 1, "Press q to quit.", theme.fg, theme)
+        if !app.startup_errors.is_empty() {
+            draw_centered(mut g, screen, 2, "${app.startup_errors.len()} failed to load; press e to see why.", theme.error, theme)
+        }
+        draw_modals(mut g, screen, app)
+        return
+    }
+
+    let panes = layout(g.cols, g.rows, app.split_ratio)
+    draw_top_bar(mut g, panes.top_bar, app)
+
+    let list_focused = app.focus is .List
+    draw_frame(mut g, panes.list, "recipes", if list_focused { theme.accent } else { theme.dim }, theme)
+    draw_list(mut g, panes.list.inset(1, 1), app)
+
+    let shown = shown_session(app)
+    let title = if shown is .Some(_) { "session" } else { "preview" }
+    draw_frame(mut g, panes.right, title, if list_focused { theme.dim } else { theme.accent }, theme)
+    let body = panes.right.inset(1, 1)
+    if !draw_shown_session(mut g, body, app, screens, shown, now_ns) { draw_preview(mut g, body, app) }
+
+    draw_status_bar(mut g, panes.status, app)
+    if !(app.mode is .Normal | .FilterInput) { terminal.hide_cursor(mut g) }
+    draw_modals(mut g, screen, app)
+}
+
+/// False when there is nothing to draw.
+priv fn draw_shown_session(
+    mut g: terminal.Grid,
+    r: Rect,
+    app: lazyjust.app.App,
+    screens: Vec<lazyjust.session.Screen>,
+    shown: Option<u64>,
+    now_ns: u64,
+) -> bool {
+    let .Some(id) = shown else { return false }
+    let .Some(meta) = app.session(id) else { return false }
+    let .Some(at) = screens.find_index({ s => s.id == id }) else { return false }
+    draw_session(mut g, r, screens[at], meta, app.focus is .Session, app.theme, now_ns)
+    true
+}
+
+priv fn draw_centered(mut g: terminal.Grid, r: Rect, row: u64, text: str, fg: terminal.Color, theme: lazyjust.theme.Theme) {
+    let w = std.num.min(text.str_width(), r.w)
+    draw_spans(mut g, Rect { x: r.x + (r.w - w) / 2, y: r.y, w, h: r.h }, r.y + row, [span(text, ink(theme, fg))])
+}

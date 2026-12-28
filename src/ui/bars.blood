@@ -1,0 +1,113 @@
+/// The title line at the top and the key hints at the bottom.
+namespace lazyjust.ui
+
+pub fn draw_top_bar(mut g: terminal.Grid, r: Rect, app: lazyjust.app.App) {
+    let theme = app.theme
+    let dim = ink(theme, theme.dim)
+    let left: Vec<Span> = [
+        span("▌", ink(theme, theme.accent)),
+        span(" ", dim),
+        span("lazyjust", bold(ink(theme, theme.fg))),
+        span("  · ", dim),
+    ]
+    let badge = if app.list_mode is .All { "" } else { active_folder(app) }
+    let badge_w = if badge.is_empty() { 0 } else { badge.str_width() + 2 }
+    let text_area = Rect { x: r.x, y: r.y, w: std.num.max(lazyjust.app.sat_sub(r.w, badge_w), 1), h: r.h }
+
+    let right: Vec<Span> = []
+    if app.list_mode is .All {
+        let recipes: u64 = 0
+        for j in app.justfiles { recipes += j.recipes.len() }
+        right.push(span("  · ${app.justfiles.len()} justfiles, $recipes recipes", dim))
+    } else {
+        let count = if app.current_justfile() is .Some(j) { j.recipes.len() } else { 0 }
+        right.push(span("  · $count recipes", dim))
+    }
+    if !app.startup_errors.is_empty() {
+        right.push(span("   ", dim))
+        right.push(span(" ${app.startup_errors.len()} load errors ", bold(ink(theme, theme.error))))
+    }
+
+    let room = std.num.max(lazyjust.app.sat_sub(text_area.w, spans_width(left) + spans_width(right)), 16)
+    let path: str = if app.list_mode is .All {
+        shorten_path(app.discovery_root, app.home, room)
+    } else if app.current_justfile() is .Some(j) {
+        shorten_path(j.path, app.home, room)
+    } else {
+        "<no justfile>"
+    }
+    left.push(span(path, dim))
+    for s in right { left.push(s.clone()) }
+    draw_spans(mut g, text_area, r.y, left)
+    if !badge.is_empty() {
+        draw_spans_right(mut g, r, r.y, [span(" $badge ", terminal.style_full(theme.badge_fg, theme.badge_bg, terminal.ATTR_NONE))])
+    }
+}
+
+priv fn active_folder(app: lazyjust.app.App) -> str {
+    if app.current_justfile() is .Some(j) { folder_name(j.path) } else { "" }
+}
+
+pub fn draw_status_bar(mut g: terminal.Grid, r: Rect, app: lazyjust.app.App) {
+    let theme = app.theme
+    let hints_w = (r.w * 60 + 50) / 100
+    draw_spans(mut g, Rect { x: r.x, y: r.y, w: hints_w, h: r.h }, r.y, hints(app))
+    if app.status_message is .Some(message) {
+        let failed = message.starts_with("err") || message.starts_with("Error")
+        let style = ink(theme, if failed { theme.error } else { theme.warn })
+        let area = Rect { x: r.x + hints_w, y: r.y, w: r.w - hints_w, h: r.h }
+        draw_spans_right(mut g, area, r.y, [span(message, style)])
+    }
+}
+
+/// The keys that matter in the current mode.
+pub fn hints(app: lazyjust.app.App) -> Vec<Span> {
+    let theme = app.theme
+    let fg = ink(theme, theme.fg)
+    let dim = ink(theme, theme.dim)
+    match app.mode {
+        .Normal => if app.focus is .Session {
+            key_hints([("F12 / Ctrl+g", "back to recipes"), ("PgUp/PgDn", "scroll"), ("F1", "help")], theme)
+        } else {
+            key_hints([("⏎", "run"), ("/", "filter"), ("t", "theme"), ("?", "help"), ("q", "quit")], theme)
+        },
+        .FilterInput => after([span("/", dim), span("${app.filter}_", fg)], [("Esc", "cancel"), ("⏎", "apply")], theme),
+        .ParamInput { row, values, cursor } => {
+            let name: str = if (app.recipe_at(row) is .Some(r)) && r.params.get_view(cursor) is .Some(p) { p.name.clone() } else { "" }
+            let lead: Vec<Span> = [
+                span("[${cursor + 1}/${std.num.max(values.len(), 1)}] ", dim),
+                span("$name = ${values.get_cloned(cursor) ?? ""}_", fg),
+            ]
+            after(lead, [("⏎", "run"), ("Esc", "cancel")], theme)
+        },
+        .ThemePicker { .. } => key_hints([("j/k", "select"), ("⏎", "apply & save"), ("Esc", "revert")], theme),
+        .Help { .. } => key_hints([("Esc / q", "close")], theme),
+        .Confirm { prompt, .. } => {
+            let out: Vec<Span> = [span("$prompt ", dim)]
+            for s in key_hints([("y", "yes"), ("n", "no")], theme) { out.push(s.clone()) }
+            out
+        },
+        .Dropdown { filter, .. } => after([span("justfile: /", dim), span("${filter}_", fg)], [("⏎", "pick"), ("Esc", "cancel")], theme),
+        .ErrorsList => key_hints([("Esc / q / e", "close")], theme),
+    }
+}
+
+priv fn after(move lead: Vec<Span>, keys: [(str, str)], theme: lazyjust.theme.Theme) -> Vec<Span> {
+    lead.push(separator(theme))
+    for s in key_hints(keys, theme) { lead.push(s.clone()) }
+    lead
+}
+
+priv fn key_hints(keys: [(str, str)], theme: lazyjust.theme.Theme) -> Vec<Span> {
+    let out: Vec<Span> = []
+    for (key, does) in keys {
+        if !out.is_empty() { out.push(separator(theme)) }
+        // The way to every other key stands out.
+        let color = if does == "help" { theme.accent } else { theme.fg }
+        out.push(span(key, ink(theme, color)))
+        out.push(span(" $does", ink(theme, theme.dim)))
+    }
+    out
+}
+
+priv fn separator(theme: lazyjust.theme.Theme) -> Span { span("  ·  ", ink(theme, theme.dim)) }

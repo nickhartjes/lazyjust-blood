@@ -1,0 +1,91 @@
+/// Settings: built-in defaults overlaid with the user's config file.
+namespace lazyjust.config
+
+@derive(Eq, Show)
+pub struct Config {
+    pub state_dir: str
+    pub sessions_log_dir: str
+    pub session_log_size_cap: u64 = 10485760
+    pub session_log_retention_days: u64 = 7
+    pub split_ratio: f64 = 0.30
+    pub render_throttle_ms: u64 = 16
+    pub tick_interval_ms: u64 = 250
+    pub theme_name: str = "tokyo-night"
+    pub icon_style: lazyjust.ui.IconStyle = .Round
+    pub list_mode: lazyjust.app.ListMode = .Active
+}
+
+pub fn defaults() -> Config needs { std.sys.Env } {
+    let state_dir = default_state_dir()
+    Config { sessions_log_dir: std.path.join(state_dir, "sessions"), state_dir }
+}
+
+/// The defaults with the config file on top. A file that is missing changes nothing; one that
+/// cannot be read or parsed is ignored as a whole and reported in `warnings`.
+pub fn load(mut warnings: Vec<str>) -> Config needs { std.sys.Fs, std.sys.Env } {
+    let base = defaults()
+    let path = file_path()
+    let text: str = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .NotFound) {
+                warnings.push("failed to load config, using defaults: $path: ${std.sys.IoKind.message(kind)}")
+            }
+            return base
+        },
+        std.Malformed { .. } => {
+            warnings.push("failed to load config, using defaults: $path is not UTF-8")
+            return base
+        },
+    }
+    try { merge(text, base, mut warnings)? } catch {
+        toml.Error { line, msg, .. } => {
+            warnings.push("failed to load config, using defaults: $path:$line: $msg")
+            base
+        },
+    }
+}
+
+/// Overlays the TOML in `text` onto `base`. Unknown keys are ignored, and a value that makes no
+/// sense keeps the base setting and adds a warning.
+pub fn merge(text: str, base: Config, mut warnings: Vec<str>) -> Config fails { toml.Error } {
+    let doc = toml.parse(text)?
+    let out = base.clone()
+    if doc.get_table("ui") is .Some(ui) {
+        if ui.get_str("theme") is .Some(name) { out.theme_name = name.clone() }
+        if ui.get_str("icon_style") is .Some(value) {
+            match lazyjust.ui.IconStyle.parse(value) {
+                .Some(style) => out.icon_style = style,
+                .None => warnings.push("unknown [ui].icon_style \"$value\", using default"),
+            }
+        }
+        if ui.get_str("list_mode") is .Some(value) {
+            match lazyjust.app.ListMode.parse(value) {
+                .Some(mode) => out.list_mode = mode,
+                .None => warnings.push("unknown [ui].list_mode \"$value\", using default"),
+            }
+        }
+        if ui.get_float("split_ratio") is .Some(ratio) { out.split_ratio = lazyjust.app.clamp_split(ratio) }
+    }
+    if doc.get_table("paths") is .Some(paths) {
+        if paths.get_str("state_dir") is .Some(dir) { out.state_dir = dir.clone() }
+        if paths.get_str("sessions_log_dir") is .Some(dir) { out.sessions_log_dir = dir.clone() }
+    }
+    if doc.get_table("logging") is .Some(logging) {
+        // Capped so the byte count below cannot overflow.
+        if count(logging, "session_log_size_cap_mb") is .Some(mb) {
+            out.session_log_size_cap = std.num.min(mb, 1048576) * 1048576
+        }
+        if count(logging, "session_log_retention_days") is .Some(days) { out.session_log_retention_days = days }
+    }
+    if doc.get_table("engine") is .Some(engine) {
+        if count(engine, "render_throttle_ms") is .Some(ms) { out.render_throttle_ms = std.num.min(ms, 60000) }
+        if count(engine, "tick_interval_ms") is .Some(ms) { out.tick_interval_ms = std.num.clamp(ms, 1, 60000) }
+    }
+    out
+}
+
+/// A non-negative integer setting.
+priv fn count(table: toml.Value, key: str) -> Option<u64> {
+    let .Some(n) = table.get_int(key) else { return .None }
+    if n < 0 { .None } else { .Some(n.to_u64()) }
+}

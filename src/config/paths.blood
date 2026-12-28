@@ -1,0 +1,26 @@
+/// Where the config, the user's themes and the state live.
+namespace lazyjust.config
+
+/// Overrides the config folder, for tests and unusual setups.
+pub const OVERRIDE_ENV: str = "LAZYJUST_CONFIG_DIR"
+
+pub fn file_path() -> str needs { std.sys.Env } { std.path.join(root(), "config.toml") }
+
+pub fn themes_dir() -> str needs { std.sys.Env } { std.path.join(root(), "themes") }
+
+priv fn root() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty(OVERRIDE_ENV) is .Some(dir) { return dir.clone() }
+    // Honoured on macOS too, for people who keep an XDG layout there.
+    if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(dir) { return std.path.join(dir, "lazyjust") }
+    under_home(if std.os.target() is .MacOs { "Library/Application Support/lazyjust" } else { ".config/lazyjust" })
+}
+
+pub fn default_state_dir() -> str needs { std.sys.Env } {
+    if std.os.target() is .MacOs { return under_home("Library/Application Support/lazyjust") }
+    if std.sys.Env.var_non_empty("XDG_STATE_HOME") is .Some(dir) { return std.path.join(dir, "lazyjust") }
+    under_home(".local/state/lazyjust")
+}
+
+priv fn under_home(rest: str) -> str needs { std.sys.Env } {
+    std.path.join(std.sys.Env.var_non_empty("HOME") ?? ".", rest)
+}

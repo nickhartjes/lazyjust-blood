@@ -1,0 +1,125 @@
+/// The help modal: every key, with the section for where it was opened marked.
+namespace lazyjust.ui
+
+pub struct HelpSection {
+    pub id: lazyjust.app.SectionId
+    pub title: str
+    /// Keys, and what they do.
+    pub keys: Vec<(str, str)>
+}
+
+pub fn help_sections() -> Vec<HelpSection> {
+    [
+        HelpSection {
+            id: .ListFocus,
+            title: "List focus",
+            keys: [
+                ("j / k, ↓ / ↑", "move cursor within recipes list"),
+                ("h / l, ← / →", "cycle through the recipe's previous run sessions"),
+                ("Enter", "run recipe — if a session is already running for it, jump there"),
+                ("Shift+Enter / r", "always spawn a new session (never reuse)"),
+                ("/", "enter fuzzy-filter mode"),
+                ("d", "open justfile-switcher dropdown (disabled in list_mode=all)"),
+                ("Tab", "cycle focus between list and session pane"),
+                ("K", "kill the focused session (confirms)"),
+                ("x", "close the focused session (confirms)"),
+                ("Ctrl+o / Ctrl+i", "jump to next / previous session with unread output"),
+                ("L", "copy the focused session's log path"),
+                ("> / < / =", "grow / shrink / reset the left pane width"),
+                ("F1 / ?", "open this help"),
+                ("e", "open the startup-errors modal"),
+                ("q / Ctrl+c", "quit — confirms if sessions are running (Ctrl+c in a focused session forwards SIGINT to the child)"),
+            ],
+        },
+        HelpSection {
+            id: .SessionFocus,
+            title: "Session focus",
+            keys: [
+                ("F12 / Ctrl+g", "return focus to the recipes list"),
+                ("PgUp / PgDn", "scroll session output up / down"),
+                ("Home / End", "jump to top / bottom of scrollback"),
+                ("(all other keys)", "forwarded to the running shell as typed input"),
+                ("F1", "open help (globally intercepted; does not reach the shell)"),
+            ],
+        },
+        HelpSection {
+            id: .Filter,
+            title: "Filter mode (after /)",
+            keys: [
+                ("a–z, 0–9, …", "extend the filter pattern"),
+                ("Backspace", "remove last character"),
+                ("Enter", "commit filter and return to list"),
+                ("Esc", "discard filter and return to list"),
+            ],
+        },
+        HelpSection {
+            id: .Dropdown,
+            title: "Justfile dropdown (after d)",
+            keys: [
+                ("a–z, …", "filter the justfile list"),
+                ("j / k, ↑ / ↓", "move cursor"),
+                ("Enter", "select justfile"),
+                ("Esc", "cancel"),
+            ],
+        },
+        HelpSection {
+            id: .Param,
+            title: "Param input (modal)",
+            keys: [
+                ("a–z, 0–9, …", "edit the current parameter"),
+                ("Backspace", "remove last character"),
+                ("Tab", "move to next parameter"),
+                ("Enter", "commit all parameters and spawn the recipe"),
+                ("Esc", "cancel"),
+            ],
+        },
+        HelpSection {
+            id: .Confirm,
+            title: "Confirm prompt (K / x / q on running sessions)",
+            keys: [
+                ("y / Enter", "confirm"),
+                ("n / c / Esc", "cancel"),
+            ],
+        },
+        HelpSection {
+            id: .Errors,
+            title: "Errors list (after e)",
+            keys: [
+                ("Esc / q / e", "close"),
+            ],
+        },
+        HelpSection {
+            id: .HelpItself,
+            title: "Help (this modal)",
+            keys: [
+                ("j / k, ↑ / ↓", "scroll by one line"),
+                ("PgUp / PgDn", "scroll by ten lines"),
+                ("Home / End", "jump to top / bottom"),
+                ("Esc / q / ? / F1", "close"),
+            ],
+        },
+    ]
+}
+
+pub fn draw_help(mut g: terminal.Grid, screen: Rect, scroll: u64, origin: lazyjust.app.SectionId, theme: lazyjust.theme.Theme) {
+    let inner = draw_modal(mut g, screen.centered(72, std.num.min(lazyjust.app.sat_sub(screen.h, 4), 30)), "help", theme)
+    let lines = wrap_lines(help_lines(origin, theme), inner.w)
+    draw_lines(mut g, inner, lines, std.num.min(scroll, lazyjust.app.sat_sub(lines.len(), inner.h)))
+}
+
+pub fn help_lines(origin: lazyjust.app.SectionId, theme: lazyjust.theme.Theme) -> Vec<Vec<Span>> {
+    let fg = ink(theme, theme.fg)
+    let out: Vec<Vec<Span>> = []
+    for section in help_sections() {
+        if !out.is_empty() { out.push([]) }
+        let here = section.id == origin
+        let title = bold(if here { ink(theme, theme.accent) } else { fg })
+        out.push([span(if here { "▸ " } else { "  " }, fg), span(section.title, title)])
+        for (keys, does) in section.keys {
+            let line = "    "
+            std.text.push_pad_end(mut line, keys, 20, std.text.Char(' '))
+            out.push([span("$line  $does", fg)])
+        }
+    }
+    out
+}

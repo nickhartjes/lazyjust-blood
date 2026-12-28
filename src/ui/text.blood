@@ -1,0 +1,184 @@
+/// Areas, styled text and word wrapping: the few drawing pieces every view shares.
+namespace lazyjust.ui
+
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x: u64
+    pub y: u64
+    pub w: u64
+    pub h: u64
+}
+
+/// `r` with `dx` columns and `dy` rows taken off every side.
+pub fn Rect.inset(r: Rect, dx: u64, dy: u64) -> Rect {
+    Rect { x: r.x + dx, y: r.y + dy, w: lazyjust.app.sat_sub(r.w, 2 * dx), h: lazyjust.app.sat_sub(r.h, 2 * dy) }
+}
+
+/// A `w` by `h` area in the middle of `r`, or as much of one as fits.
+pub fn Rect.centered(r: Rect, w: u64, h: u64) -> Rect {
+    let fit_w = std.num.min(w, r.w)
+    let fit_h = std.num.min(h, r.h)
+    Rect { x: r.x + (r.w - fit_w) / 2, y: r.y + (r.h - fit_h) / 2, w: fit_w, h: fit_h }
+}
+
+pub struct Span {
+    pub text: str
+    pub style: terminal.Style
+}
+
+pub fn span(text: str, style: terminal.Style) -> Span { Span { text: text.clone(), style } }
+
+/// Text in colour `fg` on the theme's background.
+pub fn ink(theme: lazyjust.theme.Theme, fg: terminal.Color) -> terminal.Style {
+    terminal.style_full(fg, theme.bg, terminal.ATTR_NONE)
+}
+
+pub fn bold(style: terminal.Style) -> terminal.Style {
+    terminal.style_full(style.fg, style.bg, terminal.attr_with(style.attr, terminal.ATTR_BOLD))
+}
+
+/// The style of the selected row in any list.
+pub fn selection(theme: lazyjust.theme.Theme) -> terminal.Style {
+    terminal.style_full(theme.selected_fg, theme.highlight, terminal.ATTR_BOLD)
+}
+
+pub fn fill(mut g: terminal.Grid, r: Rect, style: terminal.Style) {
+    terminal.fill_rect(mut g, terminal.rect(r.x, r.y, r.w, r.h), std.text.Char(' '), style)
+}
+
+/// Columns the spans take up.
+pub fn spans_width(spans: Vec<Span>) -> u64 {
+    let total: u64 = 0
+    for s in spans { total += s.text.str_width() }
+    total
+}
+
+/// Draws `spans` on row `y`, from the left edge of `r` and no further than its right edge.
+pub fn draw_spans(mut g: terminal.Grid, r: Rect, y: u64, spans: Vec<Span>) {
+    if y < r.y || y >= r.y + r.h { return }
+    let x = r.x
+    let end = r.x + r.w
+    for s in spans {
+        if x >= end { break }
+        let _ = terminal.put_str_clipped(mut g, x, y, end - x, s.text, s.style)
+        x += s.text.str_width()
+    }
+}
+
+/// Like `draw_spans`, but against the right edge.
+pub fn draw_spans_right(mut g: terminal.Grid, r: Rect, y: u64, spans: Vec<Span>) {
+    let w = std.num.min(spans_width(spans), r.w)
+    draw_spans(mut g, Rect { x: r.x + r.w - w, y: r.y, w, h: r.h }, y, spans)
+}
+
+/// Draws `lines` from the top of `r`, skipping the first `skip`.
+pub fn draw_lines(mut g: terminal.Grid, r: Rect, lines: Vec<Vec<Span>>, skip: u64) {
+    for i in 0..r.h {
+        if lines.get_view(skip + i) is .Some(line) { draw_spans(mut g, r, r.y + i, line) } else { break }
+    }
+}
+
+/// A rounded frame on the theme's background, with its title in the top edge.
+pub fn draw_frame(mut g: terminal.Grid, r: Rect, title: str, border: terminal.Color, theme: lazyjust.theme.Theme) {
+    if r.w == 0 || r.h == 0 { return }
+    fill(mut g, r, ink(theme, theme.fg))
+    terminal.draw_box(mut g, terminal.rect(r.x, r.y, r.w, r.h), .Rounded, ink(theme, border))
+    let top = Rect { x: r.x + 1, y: r.y, w: lazyjust.app.sat_sub(r.w, 2), h: 1 }
+    draw_spans(mut g, top, r.y, [span(" $title ", bold(ink(theme, theme.fg)))])
+}
+
+/// Draws a modal's frame over whatever is there and returns the area inside its padding.
+pub fn draw_modal(mut g: terminal.Grid, r: Rect, title: str, theme: lazyjust.theme.Theme) -> Rect {
+    draw_frame(mut g, r, title, theme.accent, theme)
+    r.inset(3, 2)
+}
+
+priv struct Glyph {
+    text: str
+    style: terminal.Style
+    width: u64
+    space: bool
+}
+
+/// Breaks every line at word boundaries so that it fits in `width` columns. Indentation is kept,
+/// and a word too long for a line of its own is cut.
+pub fn wrap_lines(lines: Vec<Vec<Span>>, width: u64) -> Vec<Vec<Span>> {
+    let out: Vec<Vec<Span>> = []
+    if width == 0 { return out }
+    for line in lines { wrap_line(line, width, mut out) }
+    out
+}
+
+priv fn wrap_line(line: Vec<Span>, width: u64, mut out: Vec<Vec<Span>>) {
+    let first = out.len()
+    // The row being built, then the spaces and the word that follow it but may not fit.
+    let row: Vec<Glyph> = []
+    let spaces: Vec<Glyph> = []
+    let word: Vec<Glyph> = []
+    let after_word = false
+    for glyph in glyphs_of(line) {
+        if glyph.width > width { continue }
+        let word_ended = after_word && glyph.space
+        let too_long = row.is_empty() && glyphs_width(word) + glyphs_width(spaces) + glyph.width > width
+        if word_ended || too_long {
+            take_all(mut row, mut spaces)
+            take_all(mut row, mut word)
+        }
+        let used = glyphs_width(row)
+        if used >= width || (glyph.width > 0 && used + glyphs_width(spaces) + glyphs_width(word) >= width) {
+            out.push(to_spans(row))
+            row.clear()
+            // The spaces at the break belong to the row that just ended.
+            let room = lazyjust.app.sat_sub(width, used)
+            let kept: Vec<Glyph> = []
+            for s in spaces {
+                if kept.is_empty() && s.width <= room { room -= s.width } else { kept.push(s.clone()) }
+            }
+            spaces = kept
+            if glyph.space && spaces.is_empty() { continue }
+        }
+        after_word = !glyph.space
+        if glyph.space { spaces.push(glyph.clone()) } else { word.push(glyph.clone()) }
+    }
+    take_all(mut row, mut spaces)
+    take_all(mut row, mut word)
+    if !row.is_empty() || out.len() == first { out.push(to_spans(row)) }
+}
+
+priv fn glyphs_of(line: Vec<Span>) -> Vec<Glyph> {
+    let out: Vec<Glyph> = []
+    for s in line {
+        let at: u64 = 0
+        while at < s.text.len() {
+            let cluster = s.text.cluster_at(at)
+            let text = s.text[at..cluster.end].clone()
+            out.push(Glyph { space: text == " " || text == "\t", text, style: s.style, width: cluster.width })
+            at = cluster.end
+        }
+    }
+    out
+}
+
+priv fn glyphs_width(glyphs: Vec<Glyph>) -> u64 {
+    let total: u64 = 0
+    for g in glyphs { total += g.width }
+    total
+}
+
+priv fn take_all(mut to: Vec<Glyph>, mut from: Vec<Glyph>) {
+    for g in from { to.push(g.clone()) }
+    from.clear()
+}
+
+priv fn to_spans(glyphs: Vec<Glyph>) -> Vec<Span> {
+    let out: Vec<Span> = []
+    for g in glyphs {
+        if !out.is_empty() && out[out.len() - 1].style == g.style {
+            let last = out.len() - 1
+            out[last].text.push(g.text)
+        } else {
+            out.push(Span { text: g.text.clone(), style: g.style })
+        }
+    }
+    out
+}

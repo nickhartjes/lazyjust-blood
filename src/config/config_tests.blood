@@ -1,0 +1,108 @@
+namespace lazyjust.config
+
+priv fn merged(text: str) -> (Config, Vec<str>) needs { std.sys.Env } fails { toml.Error } {
+    let warnings: Vec<str> = []
+    let config = merge(text, defaults(), mut warnings)?
+    (config, warnings)
+}
+
+test "an empty file changes nothing" {
+    provide { std.sys.Env.Test } {
+        let (c, warnings) = merged("")?
+        assert c == defaults() && warnings.is_empty()
+        assert c.render_throttle_ms == 16 && c.tick_interval_ms == 250
+        assert c.theme_name == "tokyo-night" && c.list_mode is .Active && c.icon_style is .Round
+    }
+}
+
+test "settings apply" {
+    provide { std.sys.Env.Test } {
+        let (c, warnings) = merged(r#"
+            [ui]
+            theme = "gruvbox-dark"
+            icon_style = "ASCII"
+            list_mode = "all"
+            split_ratio = 0.5
+            [paths]
+            state_dir = "/tmp/lj"
+            [logging]
+            session_log_size_cap_mb = 5
+            session_log_retention_days = 2
+            [engine]
+            render_throttle_ms = 8
+            tick_interval_ms = 500
+            [later]
+            unknown = true
+        "#)?
+        assert warnings.is_empty()
+        assert c.theme_name == "gruvbox-dark" && c.icon_style is .Ascii && c.list_mode is .All
+        assert c.split_ratio == 0.5
+        assert c.state_dir == "/tmp/lj" && c.sessions_log_dir == defaults().sessions_log_dir
+        assert c.session_log_size_cap == 5 * 1048576 && c.session_log_retention_days == 2
+        assert c.render_throttle_ms == 8 && c.tick_interval_ms == 500
+    }
+}
+
+test "senseless values keep the default" {
+    provide { std.sys.Env.Test } {
+        let (c, warnings) = merged("[ui]\nicon_style = \"bogus\"\nlist_mode = \"weird\"\nsplit_ratio = 9.0\n[engine]\ntick_interval_ms = -1\n")?
+        assert c.icon_style is .Round && c.list_mode is .Active && warnings.len() == 2
+        assert c.split_ratio == lazyjust.app.SPLIT_MAX && c.tick_interval_ms == 250
+    }
+}
+
+test "the template is valid and holds the defaults" {
+    provide { std.sys.Env.Test } {
+        let (c, warnings) = merged(TEMPLATE)?
+        assert c == defaults() && warnings.is_empty()
+    }
+}
+
+test "paths follow the environment" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/me")
+        assert file_path().starts_with("/home/me/") && file_path().ends_with("/lazyjust/config.toml")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/xdg")
+        assert file_path() == "/xdg/lazyjust/config.toml" && themes_dir() == "/xdg/lazyjust/themes"
+        std.sys.Env.Test.set(OVERRIDE_ENV, "/over")
+        assert file_path() == "/over/config.toml" && themes_dir() == "/over/themes"
+    }
+}
+
+test "loading survives a missing or broken file" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("lazyjust")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Env.Test.set(OVERRIDE_ENV, tmp.path())
+        let warnings: Vec<str> = []
+        assert load(mut warnings) == defaults() && warnings.is_empty()
+        std.sys.write_text(file_path(), "[engine]\nrender_throttle_ms = 8\n")?
+        assert load(mut warnings).render_throttle_ms == 8 && warnings.is_empty()
+        std.sys.write_text(file_path(), "nope = = =")?
+        assert load(mut warnings) == defaults() && warnings.len() == 1
+    }
+}
+
+test "saving the theme keeps everything else" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("lazyjust")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fresh = tmp.join("new/config.toml")?
+        assert set_theme(fresh, "nord") is .None
+        assert std.sys.Fs.read_text(fresh)? == "[ui]\ntheme = \"nord\"\n"
+
+        let path = tmp.join("config.toml")?
+        std.sys.write_text(path, "# top\n[ui]\n# keep\ntheme = \"tokyo-night\"\nsplit_ratio = 0.30\n\n[engine]\nrender_throttle_ms = 16\n")?
+        assert set_theme(path, "dracula") is .None
+        assert std.sys.Fs.read_text(path)? == "# top\n[ui]\n# keep\ntheme = \"dracula\"\nsplit_ratio = 0.30\n\n[engine]\nrender_throttle_ms = 16\n"
+
+        std.sys.write_text(path, "[engine]\nrender_throttle_ms = 8\n")?
+        assert set_theme(path, "nord") is .None
+        let text = std.sys.Fs.read_text(path)?
+        assert text.contains("[ui]") && text.contains("theme = \"nord\"") && text.contains("render_throttle_ms = 8")
+
+        std.sys.write_text(path, "nope = = =")?
+        assert set_theme(path, "nord") is .Some(_)
+        assert std.sys.Fs.read_text(path)? == "nope = = ="
+    }
+}

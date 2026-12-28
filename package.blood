@@ -1,0 +1,21 @@
+/// A terminal UI for the `just` command runner.
+Package {
+    name: "lazyjust"
+    version: "0.1.0"
+    entry: "lazyjust.main"
+    src: "src"
+    toolchain: "0.0.25"
+    caps: [.Env, .Fs, .Process, .Clock, .Stdio]
+    // For `std.os.Libc` (poll and fcntl); nothing is linked in.
+    ffi: .Some { value: Ffi { symbols: [] } }
+    test_caps: [.Env, .Fs, .Process, .Clock, .Stdio]
+    deps: [
+        Dep { name: "fuzzy", source: .Blood },
+        Dep { name: "pty", source: .Blood, allow_ffi: true },
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
+        Dep { name: "toml", source: .Blood },
+        Dep { name: "ui.tokens", source: .Blood },
+        Dep { name: "vt", source: .Blood },
+        Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true },
+    ]
+}

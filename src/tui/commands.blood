@@ -1,0 +1,214 @@
+/// What keys do beyond changing the app state: starting, ending and typing into sessions.
+namespace lazyjust.tui
+
+/// Handles one key press. False means quit.
+pub fn on_key(
+    mut app: lazyjust.app.App,
+    mut mgr: lazyjust.session.Manager,
+    cfg: lazyjust.config.Config,
+    size: pty.WinSize,
+    key: lazyjust.input.Key,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, pty.PtySys, std.os.Libc } {
+    if key.code == lazyjust.input.KEY_F1 && !(app.mode is .Help { .. }) {
+        lazyjust.app.reduce(mut app, .OpenHelp)
+        return true
+    }
+    if app.focus is .Session && app.mode is .Normal {
+        session_key(mut app, mut mgr, key)
+        return true
+    }
+    let .Some(action) = lazyjust.input.action_for(key, app.mode) else { return true }
+    match action {
+        .RequestQuit => {
+            if !app.has_live_sessions() { return false }
+            lazyjust.app.reduce(mut app, action)
+        },
+        .AcceptConfirm => return accept(mut app, mut mgr),
+        .RunHighlighted(force_new) => run_highlighted(mut app, mut mgr, cfg, size, force_new),
+        .ParamCommit => commit_params(mut app, mut mgr, cfg, size),
+        .CycleFocus | .CycleHistoryPrev | .CycleHistoryNext
+        | .RequestKillSession | .RequestCloseSession | .CopyLogPath => {
+            // Act on, or step from, the session that can be seen, not one behind it.
+            if lazyjust.ui.shown_session(app) is .Some(id) { app.active_session = .Some(id) }
+            lazyjust.app.reduce(mut app, action)
+        },
+        _ => lazyjust.app.reduce(mut app, action),
+    }
+    true
+}
+
+/// Handles pasted text: input for the focused session, or for the text field being edited.
+pub fn on_paste(mut app: lazyjust.app.App, mut mgr: lazyjust.session.Manager, text: str)
+    needs { std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc }
+{
+    // The fields are one line long.
+    let line = std.text.replace(std.text.replace(text, "\r", " "), "\n", " ")
+    match app.mode {
+        .FilterInput => lazyjust.app.reduce(mut app, .FilterText(line)),
+        .ParamInput { .. } => lazyjust.app.reduce(mut app, .ParamText(line)),
+        .Dropdown { .. } => lazyjust.app.reduce(mut app, .DropdownText(line)),
+        .Normal => if app.focus is .Session && app.active_session is .Some(id) {
+            if mgr.screen_index(id) is .Some(at) {
+                let bytes = mgr.screens[at].term.encode_paste(text)
+                mgr.write(id, bytes.view_of())
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Applies what the sessions reported since the last turn.
+pub fn on_events(mut app: lazyjust.app.App, events: Vec<lazyjust.session.Event>) needs { std.sys.Fs, std.sys.Env } {
+    for e in events {
+        match e {
+            .Output(id) => if app.active_session != .Some(id) { lazyjust.app.reduce(mut app, .MarkUnread(id)) },
+            .RecipeExited { id, code } => lazyjust.app.reduce(mut app, .RecipeExited { id, code }),
+            .SessionExited { id, code } => lazyjust.app.reduce(mut app, .SessionExited { id, code }),
+        }
+    }
+}
+
+/// A key while a session has the focus: scrolls it, leaves it, or is typed into it.
+priv fn session_key(mut app: lazyjust.app.App, mut mgr: lazyjust.session.Manager, key: lazyjust.input.Key)
+    needs { std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc }
+{
+    if key.code == lazyjust.input.KEY_F12 || (key.code == 'g' && key.ctrl()) {
+        lazyjust.app.reduce(mut app, .FocusList)
+        return
+    }
+    let .Some(id) = app.active_session else { return }
+    let .Some(at) = mgr.screen_index(id) else { return }
+    match key.code {
+        lazyjust.input.KEY_PAGE_UP => mgr.screens[at].term.scroll(.Delta(10)),
+        lazyjust.input.KEY_PAGE_DOWN => mgr.screens[at].term.scroll(.Delta(-10)),
+        lazyjust.input.KEY_HOME => mgr.screens[at].term.scroll(.Top),
+        lazyjust.input.KEY_END => mgr.screens[at].term.scroll(.Bottom),
+        _ => {
+            let bytes = lazyjust.input.encode_key(key, mgr.screens[at].term)
+            if !bytes.is_empty() {
+                mgr.screens[at].term.scroll(.Bottom)
+                mgr.write(id, bytes.view_of())
+            }
+        },
+    }
+}
+
+/// Carries out the confirm modal's question. False means quit.
+priv fn accept(mut app: lazyjust.app.App, mut mgr: lazyjust.session.Manager) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, pty.PtySys, std.os.Libc }
+{
+    let asked: Option<lazyjust.app.ConfirmAction> = if app.mode is .Confirm { on_accept, .. } { .Some(on_accept) } else { .None }
+    app.mode = .Normal
+    if asked is .Some(what) {
+        match what {
+            // The caller ends the sessions on its way out.
+            .QuitKillAll => return false,
+            .KillSession(id) => {
+                mgr.kill(id)
+                lazyjust.app.reduce(mut app, .KillSession(id))
+            },
+            .CloseSession(id) => {
+                mgr.kill(id)
+                mgr.forget(id)
+                lazyjust.app.reduce(mut app, .CloseSession(id))
+            },
+        }
+    }
+    true
+}
+
+/// Goes to the recipe's live session if it has one, asks for parameters if it takes any, and
+/// otherwise runs it. `force_new` skips the first step.
+priv fn run_highlighted(
+    mut app: lazyjust.app.App,
+    mut mgr: lazyjust.session.Manager,
+    cfg: lazyjust.config.Config,
+    size: pty.WinSize,
+    force_new: bool,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, pty.PtySys, std.os.Libc } {
+    let row = app.list_cursor
+    let live: Option<u64> = .None
+    let values: Vec<str> = []
+    match app.recipe_at_cursor() {
+        .Some(recipe) => {
+            for id in recipe.runs {
+                if (app.session(id) is .Some(s)) && s.status.is_live() { live = .Some(id) }
+            }
+            values = [(p.default ?? "").clone() for p in recipe.params]
+        },
+        .None => return,
+    }
+    if !force_new && live is .Some(id) {
+        app.active_session = .Some(id)
+        app.focus = .Session
+        lazyjust.app.reduce(mut app, .MarkRead(id))
+        return
+    }
+    if values.is_empty() {
+        start(mut app, mut mgr, cfg, size, row, [])
+    } else {
+        app.mode = .ParamInput { row, values, cursor: 0 }
+    }
+}
+
+priv fn commit_params(
+    mut app: lazyjust.app.App,
+    mut mgr: lazyjust.session.Manager,
+    cfg: lazyjust.config.Config,
+    size: pty.WinSize,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, pty.PtySys, std.os.Libc } {
+    let at: u64 = 0
+    let args: Vec<str> = []
+    if app.mode is .ParamInput { row, values, .. } {
+        at = row
+        if app.recipe_at(row) is .Some(recipe) { args = arguments(recipe, values) }
+    } else {
+        return
+    }
+    app.mode = .Normal
+    start(mut app, mut mgr, cfg, size, at, args)
+}
+
+/// The arguments to pass. Trailing ones left empty are dropped where `just` has something better:
+/// a default it computes, or nothing at all for a variadic parameter.
+pub fn arguments(recipe: lazyjust.app.Recipe, values: Vec<str>) -> Vec<str> {
+    let out = values.clone()
+    while !out.is_empty() && out[out.len() - 1].is_empty() {
+        let .Some(p) = recipe.params.get_view(out.len() - 1) else { break }
+        if !p.computed_default && !(p.kind is .Variadic) { break }
+        out.truncate(out.len() - 1)
+    }
+    out
+}
+
+/// Starts the recipe on list row `row`. A failure is shown and logged.
+priv fn start(
+    mut app: lazyjust.app.App,
+    mut mgr: lazyjust.session.Manager,
+    cfg: lazyjust.config.Config,
+    size: pty.WinSize,
+    row: u64,
+    args: Vec<str>,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, pty.PtySys, std.os.Libc } {
+    let .Some(pos) = app.visible.get_cloned(row) else { return }
+    let justfile = app.justfiles[pos.jf].path.clone()
+    let recipe = app.justfiles[pos.jf].recipes[pos.recipe].name.clone()
+    let id = app.take_session_id()
+    let started = try {
+        let log_path = lazyjust.session.log_path(cfg.sessions_log_dir, id, recipe)?
+        let request = lazyjust.session.SpawnRequest {
+            id, justfile, recipe, args: args.clone(), size, log_path, log_cap: cfg.session_log_size_cap,
+        }
+        mgr.spawn(request)?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            let why = "$path: ${std.sys.IoKind.message(kind)}"
+            app.warnings.push("could not start a session: $why")
+            app.status_message = .Some("error: $why")
+            return
+        },
+    }
+    app.sessions.push(started)
+    app.active_session = .Some(id)
+    app.justfiles[pos.jf].recipes[pos.recipe].runs.push(id)
+}

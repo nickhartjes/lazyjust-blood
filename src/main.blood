@@ -1,0 +1,88 @@
+/// lazyjust: a terminal UI for the `just` command runner.
+namespace lazyjust
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    provide { pty.PtySys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+        try {
+            match lazyjust.cli.parse(std.os.args())? {
+                .Help => {
+                    std.sys.Stdio.write_out(lazyjust.cli.USAGE)?
+                    0
+                },
+                .Version => {
+                    std.sys.Stdio.write_out("lazyjust ${lazyjust.cli.VERSION}\n")?
+                    0
+                },
+                .ConfigPath => {
+                    std.sys.Stdio.write_out("${lazyjust.config.file_path()}\n")?
+                    0
+                },
+                .ConfigInit => init_config()?,
+                .Run(options) => run(options)?,
+            }
+        } catch {
+            lazyjust.cli.UsageError { message } => {
+                std.sys.Stdio.eprintln("error: $message\n\nFor more information, try '--help'.")
+                2
+            },
+            lazyjust.discovery.JustNotFound { .. } => {
+                std.sys.Stdio.eprintln("`just` binary not found on PATH. Install: https://github.com/casey/just")
+                2
+            },
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("error: $path: ${std.sys.IoKind.message(kind)}")
+                1
+            },
+        }
+    }
+}
+
+priv fn init_config() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let path = lazyjust.config.file_path()
+    if std.sys.Fs.exists(path)? {
+        std.sys.Stdio.eprintln("error: config file already exists at $path; refusing to overwrite")
+        return 1
+    }
+    if std.path.parent_view(path) is .Some(dir) { std.sys.Fs.make_dir_all(dir)? }
+    std.sys.write_text(path, lazyjust.config.TEMPLATE)?
+    std.sys.Stdio.write_out("wrote $path\n")?
+    0
+}
+
+priv fn run(options: lazyjust.cli.Options) -> u8
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio,
+        pty.PtySys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup,
+    }
+    fails { lazyjust.discovery.JustNotFound, std.sys.IoError }
+{
+    let warnings: Vec<str> = []
+    let cfg = lazyjust.config.load(mut warnings)
+    if options.list_mode is .Some(mode) { cfg.list_mode = mode }
+
+    let found = lazyjust.discovery.discover(options.path, options.justfile)?
+    let pruned = try lazyjust.session.prune_logs(cfg.sessions_log_dir, cfg.session_log_retention_days)
+    if pruned is .Err(e) { warnings.push("could not remove old session logs: ${e.path}: ${std.sys.IoKind.message(e.kind)}") }
+
+    let theme = lazyjust.theme.resolve(cfg.theme_name, mut warnings)
+    let cwd = std.sys.Fs.resolve(".")?
+    let lazyjust.discovery.Found { justfiles, errors, active } = move found
+    let app = lazyjust.app.App.start(lazyjust.app.App {
+        justfiles,
+        active_justfile: active,
+        split_ratio: cfg.split_ratio,
+        theme,
+        theme_name: cfg.theme_name.clone(),
+        icon_style: cfg.icon_style,
+        startup_errors: errors,
+        list_mode: cfg.list_mode,
+        discovery_root: lazyjust.discovery.absolutize(options.path ?? ".", cwd),
+        home: std.sys.Env.var_non_empty("HOME") ?? "",
+        warnings,
+    })
+    if !lazyjust.tui.run(move app, cfg, options.log_warnings) {
+        std.sys.Stdio.eprintln("error: lazyjust needs a terminal")
+        return 1
+    }
+    0
+}

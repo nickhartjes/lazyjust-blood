@@ -1,0 +1,115 @@
+/// The pieces the whole-screen snapshots do not reach: sessions, long lists and narrow panes.
+namespace lazyjust.ui
+
+priv fn screen_of(output: str, rows: u64, cols: u64) -> lazyjust.session.Screen {
+    let term = vt.Terminal.with_config(vt.Config {
+        size: vt.GridSize { rows, cols }, scrollback: .Lines(100), color_scheme: .Dark,
+    })
+    term.feed(output)
+    lazyjust.session.Screen { id: 1, term }
+}
+
+priv fn row_of(g: terminal.Grid, y: u64) -> str {
+    let out = ""
+    for x in 0..g.cols { out.push(terminal.cell_text(g, x, y)) }
+    std.text.trim_end(out).clone()
+}
+
+priv fn text_of(spans: Vec<Span>) -> str {
+    let out = ""
+    for s in spans { out.push(s.text) }
+    out
+}
+
+priv fn drawn(screen: lazyjust.session.Screen, focused: bool) -> terminal.Grid {
+    let g = terminal.new_grid(40, 6)
+    let meta = lazyjust.app.SessionMeta { id: 1, recipe_name: "build" }
+    let area = Rect { x: 0, y: 0, w: 40, h: 6 }
+    draw_session(mut g, area, screen, meta, focused, lazyjust.theme.default_theme(), 0)
+    g
+}
+
+test "a session's output is drawn with its colours" {
+    let theme = lazyjust.theme.default_theme()
+    let g = drawn(screen_of("plain \x1b[31;1mred\x1b[0m\r\n日本 e\u{301}!\r\n\x1b[44m\x1b[K", 4, 39), true)
+    assert row_of(g, 0).starts_with("build  ● running · 0s")
+    assert row_of(g, 2) == "plain red"
+    assert terminal.cell_style(g, 0, 2).fg == theme.fg
+    let red = terminal.cell_style(g, 6, 2)
+    assert red.fg == terminal.ansi(1) && terminal.attr_has(red.attr, terminal.ATTR_BOLD)
+    assert terminal.cell_text(g, 0, 3) == "日" && terminal.cell_text(g, 2, 3) == "本"
+    assert terminal.cell_text(g, 5, 3) == "e\u{301}" && terminal.cell_text(g, 6, 3) == "!"
+    assert terminal.cell_style(g, 10, 4).bg == terminal.ansi(4)
+}
+
+test "scrolling a session back" {
+    let screen = screen_of("1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8", 4, 39)
+    assert row_of(drawn(screen, true), 2).starts_with("5")
+    screen.term.scroll(.Top)
+    assert row_of(drawn(screen, true), 2).starts_with("1")
+}
+
+test "elapsed time" {
+    assert elapsed_text(0) == "0s" && elapsed_text(59) == "59s"
+    assert elapsed_text(60) == "1m" && elapsed_text(3599) == "59m" && elapsed_text(7200) == "2h"
+}
+
+test "the split" {
+    let wide = layout(120, 40, 0.3)
+    assert wide.list == Rect { x: 0, y: 1, w: 36, h: 38 }
+    assert wide.right == Rect { x: 36, y: 1, w: 84, h: 38 }
+    assert wide.status.y == 39
+    // The list keeps 28 columns, then the right pane keeps 48.
+    assert layout(90, 24, 0.1).list.w == 28
+    assert layout(60, 24, 0.5).list.w == 12
+    // What a session is told matches the room it is drawn in.
+    let size = session_size(wide)
+    assert size.cols.to_u64() == 81 && size.rows.to_u64() == 34
+}
+
+test "long lists keep the cursor in view" {
+    assert scroll_to(.None, 50, 10) == 0 && scroll_to(.Some(3), 5, 10) == 0
+    assert scroll_to(.Some(2), 50, 10) == 0
+    assert scroll_to(.Some(20), 50, 10) == 15
+    assert scroll_to(.Some(49), 50, 10) == 40
+}
+
+test "paths" {
+    assert shorten_path("/home/me/code/justfile", "/home/me", 40) == "~/code/justfile"
+    assert shorten_path("/home/meg/justfile", "/home/me", 40) == "/home/meg/justfile"
+    assert shorten_path("/home/me/a/bbbbbb/cc/justfile", "/home/me", 18) == "~/…/cc/justfile"
+    assert shorten_path("/very/long/path/justfile", "", 3) == "/…/justfile"
+    assert relative_to("/p/web/justfile", "/p") == "web/justfile"
+    assert relative_to("/q/justfile", "/p") == "/q/justfile"
+    assert folder_name("/p/web/justfile") == "web" && folder_name("./justfile") == ""
+}
+
+test "cutting text" {
+    assert shorten_end("abc", 3) == "abc" && shorten_end("abcd", 3) == "ab…"
+    assert shorten_end("日本語", 4) == "日…" && shorten_end("abc", 0) == ""
+}
+
+test "wrapping" {
+    let style = ink(lazyjust.theme.default_theme(), .Default)
+    let wrapped = [text_of(l) for l in wrap_lines([[span("one two three", style)], [], [span("  abcdefghij", style)]], 7)]
+    assert wrapped == ["one two", "three", "", "  abcde", "fghij"]
+}
+
+test "the list of every justfile" {
+    let one = lazyjust.app.Justfile { path: "/p/justfile", recipes: [lazyjust.app.Recipe { name: "build" }], groups: [] }
+    let two = lazyjust.app.Justfile { path: "/p/web/justfile", recipes: [lazyjust.app.Recipe { name: "dev" }], groups: [] }
+    let app = lazyjust.app.App.start(lazyjust.app.App {
+        justfiles: [one, two],
+        list_mode: .All,
+        discovery_root: "/p",
+        theme: lazyjust.theme.default_theme(),
+        theme_name: "tokyo-night",
+        icon_style: .Round,
+    })
+    let rows = list_rows(app, 20)
+    let lines = [text_of(l).trim().clone() for l in rows.lines]
+    assert lines.len() == 4
+    assert lines[0].starts_with("justfile ─") && lines[1] == "▶ build"
+    assert lines[2].starts_with("web/justfile ─") && lines[3] == "○ dev"
+    assert rows.selected == .Some(1)
+}

@@ -1,0 +1,44 @@
+namespace lazyjust.cli
+
+priv fn options_of(args: Vec<str>) -> Option<Options> {
+    if (try parse(args)) is .Ok(.Run(o)) { .Some(o) } else { .None }
+}
+
+priv fn why(args: Vec<str>) -> str {
+    match try parse(args) {
+        .Ok(_) => "",
+        .Err(UsageError { message }) => message,
+    }
+}
+
+test "the version is the package's" {
+    provide { std.sys.Host } {
+        assert std.sys.Fs.read_text("package.blood")?.contains("\"$VERSION\"")
+    }
+}
+
+test "running" {
+    assert options_of([]) == .Some(Options {})
+    assert options_of(["web"]) == .Some(Options { path: .Some("web") })
+    assert options_of(["--justfile", "a b", "--list-mode=all", "."])
+        == .Some(Options { path: .Some("."), justfile: .Some("a b"), list_mode: .Some(.All) })
+    assert options_of(["--log-level", "OFF"]) == .Some(Options { log_warnings: false })
+    assert options_of(["--", "--help"]) == .Some(Options { path: .Some("--help") })
+    assert options_of(["--", "config"]) == .Some(Options { path: .Some("config") })
+}
+
+test "other commands" {
+    assert (try parse(["config", "path"])) is .Ok(.ConfigPath)
+    assert (try parse(["config", "init"])) is .Ok(.ConfigInit)
+    assert (try parse(["--help"])) is .Ok(.Help) && (try parse(["-V"])) is .Ok(.Version)
+}
+
+test "mistakes" {
+    assert why(["a", "b"]) == "unexpected argument 'b'"
+    assert why(["--bogus=1"]) == "unexpected argument '--bogus'"
+    assert why(["--justfile"]) == "a value is required for '--justfile'"
+    assert why(["--list-mode", "some"]) == "invalid value 'some' for '--list-mode': use active or all"
+    assert why(["--log-level", "loud"]) == "invalid value 'loud' for '--log-level'"
+    assert why(["config"]) == "'config' needs a command: path or init"
+    assert why(["config", "path", "x"]) == "unexpected argument 'x'"
+}

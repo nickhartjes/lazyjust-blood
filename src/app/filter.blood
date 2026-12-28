@@ -1,0 +1,15 @@
+/// Fuzzy matching for the recipe filter and the justfile dropdown.
+namespace lazyjust.app
+
+/// Indices of the `items` that match `query`, best first and ties in input order.
+/// An empty query keeps everything as it is.
+pub fn fuzzy_match(items: Vec<str>, query: str) -> Vec<u64> {
+    if query.is_empty() { return [i for i in 0..items.len()] }
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let ranked = matcher.rank_lines(query, items, 0, .Fuzzy)
+    // `rank_lines` breaks ties by length; the list should keep its own order instead.
+    ranked.sort_by { a, b =>
+        if a.score == b.score { a.index.cmp(b.index) } else { b.score.cmp(a.score) }
+    }
+    [r.index for r in ranked]
+}

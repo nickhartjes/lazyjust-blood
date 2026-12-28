@@ -1,0 +1,44 @@
+/// Shortens file paths for display.
+namespace lazyjust.ui
+
+/// `path` with `home` shown as `~` and, if it is still wider than `max` columns, folders dropped
+/// from the middle. The first part and the file name always stay, even past `max`.
+pub fn shorten_path(path: str, home: str, max: u64) -> str {
+    let shown = with_tilde(path, home)
+    if shown.str_width() <= max { return shown }
+    let parts = std.text.split(shown, "/")
+    if parts.len() < 3 { return shown }
+    let root = parts[0].clone()
+    let file = parts[parts.len() - 1].clone()
+    let best = "$root/…/$file"
+    let tail = ""
+    let i = parts.len() - 2
+    while i > 0 {
+        tail = "${parts[i]}/$tail"
+        let candidate = "$root/…/$tail$file"
+        if candidate.str_width() > max { break }
+        best = candidate
+        i -= 1
+    }
+    best
+}
+
+priv fn with_tilde(path: str, home: str) -> str {
+    if home.is_empty() { return path.clone() }
+    if path == home { return "~" }
+    if path.starts_with("$home/") { "~${path[home.len()..path.len()]}" } else { path.clone() }
+}
+
+/// `path` as seen from the folder `root`; a path outside it is shown whole.
+pub fn relative_to(path: str, root: str) -> str {
+    if path == root { return "./" }
+    let prefix = if root.ends_with("/") { root.clone() } else { "$root/" }
+    if path.starts_with(prefix) { path[prefix.len()..path.len()].clone() } else { path.clone() }
+}
+
+/// The name of the folder a file is in; empty when it has none.
+pub fn folder_name(path: str) -> str {
+    let parent: str = (std.path.parent_view(path) ?? "").to_owned()
+    let name: str = (std.path.file_name_view(parent) ?? "").to_owned()
+    if name == "." || name == ".." { "" } else { name }
+}

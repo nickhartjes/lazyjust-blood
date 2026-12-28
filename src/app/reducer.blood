@@ -1,0 +1,290 @@
+/// Applies one `Action` to the `App`. Anything that touches a pty happens in the event loop.
+namespace lazyjust.app
+
+pub fn reduce(mut app: App, action: Action) needs { std.sys.Fs, std.sys.Env } {
+    match action {
+        .CursorDown => if app.list_cursor + 1 < app.visible.len() { app.list_cursor += 1 },
+        .CursorUp => app.list_cursor = sat_sub(app.list_cursor, 1),
+
+        .EnterFilter => app.mode = .FilterInput,
+        .FilterText(text) => if app.mode is .FilterInput {
+            app.filter.push(text)
+            app.list_cursor = 0
+            app.refilter()
+        },
+        .FilterBackspace => if app.mode is .FilterInput {
+            pop_char(mut app.filter)
+            app.list_cursor = 0
+            app.refilter()
+        },
+        .CommitFilter => if app.mode is .FilterInput { app.mode = .Normal },
+        .CancelFilter => cancel_filter(mut app),
+
+        .GrowLeftPane => app.split_ratio = clamp_split(app.split_ratio + SPLIT_STEP),
+        .ShrinkLeftPane => app.split_ratio = clamp_split(app.split_ratio - SPLIT_STEP),
+        .ResetSplit => app.split_ratio = SPLIT_DEFAULT,
+
+        .RequestQuit => if app.has_live_sessions() {
+            app.mode = .Confirm { prompt: "Sessions running. Quit & kill all?", on_accept: .QuitKillAll }
+        } else {
+            app.mode = .Normal
+        },
+        .CancelConfirm | .CloseHelp | .CloseErrors | .CancelDropdown | .CancelParam => app.mode = .Normal,
+
+        .OpenHelp => {
+            let origin = active_section(app)
+            app.mode = .Help { scroll: 0, origin }
+        },
+        .HelpScrollDown(n) => scroll_help(mut app) { s => s + n },
+        .HelpScrollUp(n) => scroll_help(mut app) { s => sat_sub(s, n) },
+        .HelpScrollHome => scroll_help(mut app) { _ => 0 },
+        // The renderer clamps this to the last page.
+        .HelpScrollEnd => scroll_help(mut app) { _ => HELP_SCROLL_END },
+
+        .OpenErrors => app.mode = .ErrorsList,
+
+        .OpenDropdown => if app.list_mode is .All {
+            app.status_message = .Some("dropdown disabled in list_mode=all")
+        } else {
+            app.mode = .Dropdown { filter: "", cursor: app.active_justfile }
+        },
+        .DropdownText(text) => edit_dropdown(mut app) { mut filter => filter.push(text) },
+        .DropdownBackspace => edit_dropdown(mut app) { mut filter => pop_char(mut filter) },
+        .DropdownCursorDown => move_dropdown(mut app, true),
+        .DropdownCursorUp => move_dropdown(mut app, false),
+        .SelectDropdown => select_dropdown(mut app),
+
+        .SessionExited { id, code } => session_exited(mut app, id, code),
+        .RecipeExited { id, code } => recipe_exited(mut app, id, code),
+        .MarkUnread(id) => set_unread(mut app, id, true),
+        .MarkRead(id) => set_unread(mut app, id, false),
+
+        .CycleFocus => app.focus = if app.focus is .List { .Session } else { .List },
+        .FocusList => app.focus = .List,
+        .FocusNextSession => focus_neighbour(mut app, true),
+        .FocusPrevSession => focus_neighbour(mut app, false),
+
+        .ParamText(text) => edit_param(mut app) { mut value => value.push(text) },
+        .ParamBackspace => edit_param(mut app) { mut value => pop_char(mut value) },
+        .ParamNext => param_next(mut app),
+
+        .CycleHistoryPrev => cycle_history(mut app, false),
+        .CycleHistoryNext => cycle_history(mut app, true),
+
+        .RequestKillSession => if app.active_session is .Some(id) {
+            app.mode = .Confirm { prompt: "Kill session $id?", on_accept: .KillSession(id) }
+        },
+        .RequestCloseSession => if app.active_session is .Some(id) {
+            app.mode = .Confirm { prompt: "Close session $id?", on_accept: .CloseSession(id) }
+        },
+        .KillSession(id) => if app.session_index(id) is .Some(i) { app.sessions[i].status = .Exited(130) },
+        .CloseSession(id) => close_session(mut app, id),
+        .CopyLogPath => copy_log_path(mut app),
+
+        .SetListMode(mode) => {
+            app.list_mode = mode
+            app.rebuild_list()
+        },
+
+        .OpenThemePicker => open_theme_picker(mut app),
+        .PickerDown => picker_move(mut app, true),
+        .PickerUp => picker_move(mut app, false),
+        .PickerConfirm => picker_confirm(mut app),
+        .PickerCancel => picker_cancel(mut app),
+
+        // The event loop runs these; they need the session manager.
+        .AcceptConfirm | .RunHighlighted(_) | .ParamCommit => {},
+    }
+}
+
+pub const HELP_SCROLL_END: u64 = 65535
+
+/// Removes the last character, if there is one.
+pub fn pop_char(mut s: str) {
+    if !s.is_empty() {
+        let at = std.text.char_start_before(s, s.len())
+        s = s[0..at].clone()
+    }
+}
+
+pub fn clamp_split(ratio: f64) -> f64 {
+    if ratio < SPLIT_MIN { SPLIT_MIN } else if ratio > SPLIT_MAX { SPLIT_MAX } else { ratio }
+}
+
+/// Shows every recipe again with the cursor still on the one that was selected.
+priv fn cancel_filter(mut app: App) {
+    let selected = app.visible.get_cloned(app.list_cursor)
+    app.filter = ""
+    app.mode = .Normal
+    app.refilter()
+    if selected is .Some(pos) {
+        app.list_cursor = app.visible.find_index({ p => p == pos }) ?? 0
+    }
+}
+
+priv fn scroll_help(mut app: App, f: u64 -> u64) {
+    if app.mode is .Help { scroll, origin } { app.mode = .Help { scroll: f(scroll), origin } }
+}
+
+priv fn edit_dropdown(mut app: App, edit: (mut str) -> ()) {
+    if app.mode is .Dropdown { filter, .. } {
+        let next = filter.clone()
+        edit(mut next)
+        app.mode = .Dropdown { filter: next, cursor: 0 }
+    }
+}
+
+priv fn move_dropdown(mut app: App, down: bool) {
+    if app.mode is .Dropdown { filter, cursor } {
+        let kept = filter.clone()
+        let last = sat_sub(filtered_justfiles(app, kept).len(), 1)
+        let next = if down { std.num.min(cursor + 1, last) } else { sat_sub(cursor, 1) }
+        app.mode = .Dropdown { filter: kept, cursor: next }
+    }
+}
+
+priv fn select_dropdown(mut app: App) {
+    let chosen: Option<u64> = if app.mode is .Dropdown { filter, cursor } {
+        filtered_justfiles(app, filter).get_cloned(cursor)
+    } else {
+        .None
+    }
+    if chosen is .Some(jf) {
+        app.active_justfile = jf
+        app.rebuild_list()
+    }
+    app.mode = .Normal
+}
+
+/// Indices of the justfiles whose path matches the dropdown's filter.
+pub fn filtered_justfiles(app: App, filter: str) -> Vec<u64> {
+    fuzzy_match([j.path.clone() for j in app.justfiles], filter)
+}
+
+priv fn session_exited(mut app: App, id: u64, code: i32) {
+    let .Some(i) = app.session_index(id) else { return }
+    match app.sessions[i].status {
+        .Running => {
+            app.sessions[i].status = .Exited(code)
+            app.sessions[i].unread = true
+        },
+        .ShellAfterExit(_) => app.sessions[i].status = .Exited(code),
+        // Already reported, or killed on purpose.
+        .Exited(_) => {},
+    }
+}
+
+priv fn recipe_exited(mut app: App, id: u64, code: i32) {
+    let .Some(i) = app.session_index(id) else { return }
+    app.sessions[i].status = .ShellAfterExit(code)
+    if app.active_session != .Some(id) { app.sessions[i].unread = true }
+}
+
+priv fn set_unread(mut app: App, id: u64, unread: bool) {
+    if app.session_index(id) is .Some(i) { app.sessions[i].unread = unread }
+}
+
+priv fn focus_neighbour(mut app: App, next: bool) {
+    let target: Option<u64> = match app.active_session {
+        .None => if next { .Some(0) } else { .None },
+        .Some(id) => match app.session_index(id) {
+            .Some(i) => if next { .Some(i + 1) } else if i > 0 { .Some(i - 1) } else { .None },
+            .None => .None,
+        },
+    }
+    if target is .Some(i) && i < app.sessions.len() {
+        app.active_session = .Some(app.sessions[i].id)
+        app.sessions[i].unread = false
+    }
+}
+
+priv fn edit_param(mut app: App, edit: (mut str) -> ()) {
+    if app.mode is .ParamInput { row, values, cursor } {
+        let next = values.clone()
+        if cursor < next.len() { edit(mut next[cursor]) }
+        app.mode = .ParamInput { row, values: next, cursor }
+    }
+}
+
+priv fn param_next(mut app: App) {
+    if app.mode is .ParamInput { row, values, cursor } {
+        if cursor + 1 < values.len() {
+            app.mode = .ParamInput { row, values: values.clone(), cursor: cursor + 1 }
+        }
+    }
+}
+
+priv fn close_session(mut app: App, id: u64) {
+    app.sessions.retain { s => s.id != id }
+    if app.active_session == .Some(id) { app.active_session = .None }
+    for jf in mut app.justfiles {
+        for r in mut jf.recipes { r.runs.retain { run => run != id } }
+    }
+}
+
+priv fn copy_log_path(mut app: App) {
+    let .Some(id) = app.active_session else { return }
+    let .Some(i) = app.session_index(id) else { return }
+    let path = app.sessions[i].log_path.clone()
+    app.status_message = .Some("copied $path")
+    app.clipboard = .Some(path)
+}
+
+/// Shows another run of the recipe under the cursor, or its latest one first.
+priv fn cycle_history(mut app: App, next: bool) {
+    let runs: Vec<u64> = match app.recipe_at_cursor() {
+        .Some(r) => r.runs.clone(),
+        .None => return,
+    }
+    if runs.is_empty() { return }
+    let last = runs.len() - 1
+    let active = app.active_session
+    let at = match runs.find_index({ run => active == .Some(run) }) {
+        .Some(i) => if next { std.num.min(i + 1, last) } else { sat_sub(i, 1) },
+        .None => last,
+    }
+    app.active_session = .Some(runs[at])
+    set_unread(mut app, runs[at], false)
+}
+
+priv fn open_theme_picker(mut app: App) needs { std.sys.Fs, std.sys.Env } {
+    let names = lazyjust.theme.list()
+    let original_name = app.theme_name.clone()
+    let highlighted = names.find_index({ n => n == original_name }) ?? 0
+    app.mode = .ThemePicker { original_name, highlighted, names }
+}
+
+priv fn use_theme(mut app: App, name: str) needs { std.sys.Fs, std.sys.Env } {
+    app.theme = lazyjust.theme.resolve(name, mut app.warnings)
+    app.theme_name = name.clone()
+}
+
+/// Moves the highlight, wrapping at both ends, and previews that theme at once.
+priv fn picker_move(mut app: App, down: bool) needs { std.sys.Fs, std.sys.Env } {
+    if app.mode is .ThemePicker { original_name, highlighted, names } {
+        let count = names.len()
+        if count == 0 { return }
+        let at = if down { (highlighted + 1) % count } else { (highlighted + count - 1) % count }
+        let name = names[at].clone()
+        let kept = names.clone()
+        let original = original_name.clone()
+        app.mode = .ThemePicker { original_name: original, highlighted: at, names: kept }
+        use_theme(mut app, name)
+    }
+}
+
+priv fn picker_confirm(mut app: App) needs { std.sys.Fs, std.sys.Env } {
+    if !(app.mode is .ThemePicker { .. }) { return }
+    let failure: Option<str> = lazyjust.config.set_theme(lazyjust.config.file_path(), app.theme_name)
+    if failure is .Some(why) {
+        app.warnings.push("failed to persist theme: $why")
+        app.status_message = .Some("theme persist failed: $why")
+    }
+    app.mode = .Normal
+}
+
+priv fn picker_cancel(mut app: App) needs { std.sys.Fs, std.sys.Env } {
+    let original: str = if app.mode is .ThemePicker { original_name, .. } { original_name.clone() } else { return }
+    use_theme(mut app, original)
+    app.mode = .Normal
+}

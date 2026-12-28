@@ -1,0 +1,236 @@
+namespace lazyjust.app
+
+priv fn recipes(names: [str]) -> Vec<Recipe> { [Recipe { name: n.clone() } for n in names] }
+
+priv fn app_with(move justfiles: Vec<Justfile>, list_mode: ListMode) -> App {
+    let theme = lazyjust.theme.default_theme()
+    App.start(App { justfiles, list_mode, theme, theme_name: "tokyo-night", discovery_root: "/root" })
+}
+
+priv fn one_file(names: [str]) -> App {
+    app_with([Justfile { path: "/j/justfile", recipes: recipes(names), groups: [] }], .Active)
+}
+
+priv fn two_files(list_mode: ListMode) -> App {
+    app_with([
+        Justfile { path: "/root/api/justfile", recipes: recipes(["build", "test"]), groups: [] },
+        Justfile { path: "/root/web/justfile", recipes: recipes(["dev"]), groups: [] },
+    ], list_mode)
+}
+
+priv fn with_session(status: Status, unread: bool) -> App {
+    let app = one_file(["build", "test"])
+    app.sessions.push(SessionMeta { id: 1, recipe_name: "build", status, unread, log_path: "/tmp/x.log" })
+    app
+}
+
+priv fn act(mut app: App, actions: [Action]) {
+    provide { std.sys.Fs.Empty, std.sys.Env.Empty } {
+        for a in actions { reduce(mut app, a) }
+    }
+}
+
+priv fn cursor_name(app: App) -> str {
+    if app.recipe_at_cursor() is .Some(r) { r.name.clone() } else { "" }
+}
+
+test "fuzzy matching orders by score and drops the rest" {
+    let names: Vec<str> = ["build", "test", "deploy"]
+    assert fuzzy_match(names, "") == [0, 1, 2]
+    assert fuzzy_match(names, "de")[0] == 2
+    assert fuzzy_match(names, "zzz").is_empty()
+}
+
+test "the cursor stops at both ends" {
+    let app = one_file(["build", "test"])
+    act(mut app, [.CursorDown, .CursorDown])
+    assert app.list_cursor == 1
+    act(mut app, [.CursorUp, .CursorUp])
+    assert app.list_cursor == 0
+}
+
+test "filtering" {
+    let app = one_file(["build", "test"])
+    act(mut app, [.EnterFilter, .FilterText("t"), .FilterText("e")])
+    assert app.mode is .FilterInput && app.filter == "te"
+    act(mut app, [.FilterBackspace, .CommitFilter])
+    assert app.mode is .Normal && app.filter == "t"
+    act(mut app, [.CancelFilter])
+    assert app.mode is .Normal && app.filter == ""
+}
+
+test "the highlighted recipe is the one that would run, and Esc stays on it" {
+    let app = one_file(["alpha", "beta", "gamma"])
+    act(mut app, [.CursorDown, .EnterFilter, .FilterText("gam")])
+    assert app.visible.len() == 1 && cursor_name(app) == "gamma"
+    act(mut app, [.CommitFilter, .CancelFilter])
+    assert app.visible.len() == 3 && app.list_cursor == 2 && cursor_name(app) == "gamma"
+}
+
+test "deleting removes whole characters" {
+    let s = "aé"
+    pop_char(mut s)
+    assert s == "a"
+    pop_char(mut s)
+    pop_char(mut s)
+    assert s == ""
+}
+
+test "the split stays in range" {
+    let app = one_file(["a"])
+    for _ in 0..20 { act(mut app, [.GrowLeftPane]) }
+    assert app.split_ratio == SPLIT_MAX
+    for _ in 0..30 { act(mut app, [.ShrinkLeftPane]) }
+    assert app.split_ratio == SPLIT_MIN
+    act(mut app, [.ResetSplit])
+    assert app.split_ratio == SPLIT_DEFAULT
+}
+
+test "exits change the status once" {
+    let app = with_session(.Running, false)
+    act(mut app, [.SessionExited { id: 1, code: 7 }])
+    assert app.sessions[0].status == .Exited(7) && app.sessions[0].unread
+    act(mut app, [.SessionExited { id: 1, code: 0 }])
+    assert app.sessions[0].status == .Exited(7)
+
+    let app = with_session(.Running, false)
+    act(mut app, [.RecipeExited { id: 1, code: 0 }])
+    assert app.sessions[0].status == .ShellAfterExit(0) && app.sessions[0].unread
+}
+
+test "unread marks" {
+    let app = with_session(.Running, true)
+    act(mut app, [.MarkRead(1)])
+    assert !app.sessions[0].unread
+    act(mut app, [.MarkUnread(1)])
+    assert app.sessions[0].unread
+}
+
+test "killing keeps the session, closing forgets it" {
+    let app = with_session(.Running, false)
+    app.justfiles[0].recipes[0].runs.push(1)
+    app.active_session = .Some(1)
+    act(mut app, [.RequestKillSession])
+    assert app.mode == .Confirm { prompt: "Kill session 1?", on_accept: .KillSession(1) }
+    act(mut app, [.CancelConfirm, .KillSession(1)])
+    assert app.sessions[0].status == .Exited(130) && !app.has_live_sessions()
+    act(mut app, [.CloseSession(1)])
+    assert app.sessions.is_empty() && app.active_session is .None
+    assert app.justfiles[0].recipes[0].runs.is_empty()
+}
+
+test "quitting asks only while something runs" {
+    let app = with_session(.ShellAfterExit(0), false)
+    act(mut app, [.RequestQuit])
+    assert app.mode is .Confirm { on_accept: .QuitKillAll, .. }
+    let app = with_session(.Exited(0), false)
+    act(mut app, [.RequestQuit])
+    assert app.mode is .Normal
+}
+
+test "the dropdown switches justfile" {
+    let app = two_files(.Active)
+    act(mut app, [.OpenDropdown, .DropdownCursorDown, .DropdownCursorDown, .SelectDropdown])
+    assert app.active_justfile == 1 && app.mode is .Normal && cursor_name(app) == "dev"
+    act(mut app, [.OpenDropdown, .DropdownText("api"), .SelectDropdown])
+    assert app.active_justfile == 0
+    act(mut app, [.OpenDropdown, .DropdownText("zzz"), .SelectDropdown])
+    assert app.active_justfile == 0 && app.mode is .Normal
+}
+
+test "the dropdown is off when every justfile is listed" {
+    let app = two_files(.All)
+    act(mut app, [.OpenDropdown])
+    assert app.mode is .Normal
+    assert app.status_message == .Some("dropdown disabled in list_mode=all")
+}
+
+test "help remembers where it was opened and scrolls" {
+    let app = one_file(["a"])
+    act(mut app, [.OpenHelp])
+    assert app.mode == .Help { scroll: 0, origin: .ListFocus }
+    act(mut app, [.HelpScrollDown(1), .HelpScrollDown(2)])
+    assert app.mode is .Help { scroll: 3, .. }
+    act(mut app, [.HelpScrollUp(5)])
+    assert app.mode is .Help { scroll: 0, .. }
+    act(mut app, [.HelpScrollEnd])
+    assert app.mode == .Help { scroll: HELP_SCROLL_END, origin: .ListFocus }
+    act(mut app, [.HelpScrollHome])
+    assert app.mode is .Help { scroll: 0, .. }
+    act(mut app, [.CloseHelp, .EnterFilter, .OpenHelp])
+    assert app.mode is .Help { origin: .Filter, .. }
+}
+
+test "all mode walks every justfile" {
+    let app = two_files(.All)
+    assert cursor_name(app) == "build"
+    act(mut app, [.CursorDown, .CursorDown])
+    assert cursor_name(app) == "dev"
+    act(mut app, [.CursorDown])
+    assert app.list_cursor == 2
+    act(mut app, [.SetListMode(.Active)])
+    assert cursor_name(app) == "build" && app.list_cursor == 0 && app.visible.len() == 2
+}
+
+test "all mode keeps matches under their justfile" {
+    let app = app_with([
+        Justfile { path: "/root/a/justfile", recipes: recipes(["xdevx"]), groups: [] },
+        Justfile { path: "/root/b/justfile", recipes: recipes(["dev"]), groups: [] },
+    ], .All)
+    act(mut app, [.EnterFilter, .FilterText("dev")])
+    assert app.visible == [RecipePos { jf: 0, recipe: 0 }, RecipePos { jf: 1, recipe: 0 }]
+}
+
+test "switching list mode starts over" {
+    let app = two_files(.Active)
+    act(mut app, [.CursorDown])
+    app.filter = "x"
+    act(mut app, [.SetListMode(.All)])
+    assert app.list_cursor == 0 && app.filter == "" && app.list.positions().len() == 3
+}
+
+test "history follows the recipe under the cursor" {
+    let app = two_files(.All)
+    act(mut app, [.CursorDown, .CursorDown])
+    for id in [41u64, 42] {
+        app.sessions.push(SessionMeta { id, recipe_name: "dev" })
+        app.justfiles[1].recipes[0].runs.push(id)
+    }
+    act(mut app, [.CycleHistoryNext])
+    assert app.active_session == .Some(42) && !app.sessions[1].unread
+    act(mut app, [.CycleHistoryPrev, .CycleHistoryPrev])
+    assert app.active_session == .Some(41)
+}
+
+test "parameters are edited one at a time" {
+    let app = one_file(["a"])
+    app.mode = .ParamInput { row: 0, values: ["", "x"], cursor: 0 }
+    act(mut app, [.ParamText("hi"), .ParamNext, .ParamBackspace, .ParamText("y"), .ParamNext])
+    assert app.mode == .ParamInput { row: 0, values: ["hi", "y"], cursor: 1 }
+}
+
+test "the theme picker previews, reverts and saves" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("lazyjust")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Env.Test.set("LAZYJUST_CONFIG_DIR", tmp.path())
+        let path = lazyjust.config.file_path()
+        let original = "# mine\n[ui]\ntheme = \"tokyo-night\"\n\n[engine]\nrender_throttle_ms = 8\n"
+        std.sys.write_text(path, original)?
+
+        let app = one_file(["a"])
+        reduce(mut app, .OpenThemePicker)
+        reduce(mut app, .PickerDown)
+        // Last in the list, so it wraps around.
+        assert app.theme_name == "catppuccin-frappe" && app.theme.name == "Catppuccin Frappé"
+        reduce(mut app, .PickerCancel)
+        assert app.theme_name == "tokyo-night" && app.mode is .Normal
+        assert std.sys.Fs.read_text(path)? == original
+
+        reduce(mut app, .OpenThemePicker)
+        reduce(mut app, .PickerUp)
+        reduce(mut app, .PickerConfirm)
+        assert app.theme_name == "solarized-dark"
+        assert std.sys.Fs.read_text(path)? == std.text.replace(original, "tokyo-night", "solarized-dark")
+    }
+}

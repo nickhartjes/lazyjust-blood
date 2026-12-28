@@ -1,0 +1,320 @@
+/// Runs recipes: one interactive shell on a pty per session, with its screen and its log.
+namespace lazyjust.session
+
+/// Lines of history kept per session.
+const SCROLLBACK_LINES: u64 = 2000
+/// The recipe is typed once the shell has been quiet this long after printing something...
+const PRIME_IDLE_NS: u64 = 400000000
+/// ...or this long after it started, if it never does.
+const PRIME_LIMIT_NS: u64 = 5000000000
+/// If the recipe has not started this long after it was typed, whatever the shell printed is shown.
+const ECHO_LIMIT_NS: u64 = 2000000000
+/// The most to read from one session before the others and the keyboard get a turn.
+const MAX_READ_PER_TURN: u64 = 262144
+/// How long a hung-up shell gets to exit before it is killed.
+const HANGUP_GRACE_MS: u64 = 100
+
+/// What a session shows. It outlives the process, so finished output can still be read.
+pub struct Screen {
+    pub id: u64
+    pub term: vt.Terminal
+}
+
+pub linear struct Manager {
+    priv live: Vec<Live>
+    pub screens: Vec<Screen>
+}
+
+priv linear struct Live {
+    id: u64
+    pty: pty.Pty
+    log: Option<std.os.Fd>
+    log_written: u64
+    log_cap: u64
+    scanner: Scanner
+    /// Input the pty has not accepted yet.
+    outbox: std.bytes.Bytes
+    /// The recipe's command line, until it is typed.
+    prime: Option<str>
+    /// Shown instead of that line.
+    stand_in: str
+    /// When to stop hiding the typed line, while it is hidden.
+    reveal_at_ns: Option<u64>
+    started_ns: u64
+    last_output_ns: Option<u64>
+    exit_reported: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum Event {
+    Output { id: u64 }
+    RecipeExited { id: u64, code: i32 }
+    SessionExited { id: u64, code: i32 }
+}
+
+pub struct SpawnRequest {
+    pub id: u64
+    pub justfile: str
+    pub recipe: str
+    pub args: Vec<str>
+    pub size: pty.WinSize
+    pub log_path: str
+    pub log_cap: u64
+}
+
+pub fn Manager.new() -> Manager { Manager { live: Vec.new_linear<Live>(), screens: [] } }
+
+/// Starts `$SHELL -i` in the justfile's folder; the recipe is typed into it once it is ready.
+pub fn Manager.spawn(mut m: Manager, req: SpawnRequest) -> lazyjust.app.SessionMeta
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, pty.PtySys, std.os.Libc }
+    fails { std.sys.IoError }
+{
+    let shell = std.sys.Env.var_non_empty("SHELL") ?? "/bin/sh"
+    let cwd: str = (std.path.parent_view(req.justfile) ?? ".").to_owned()
+    let child = pty.Pty.spawn(shell, ["-i"], pty.SpawnOptions { cwd, size: req.size })?
+    if child.wait_handle().as_raw_fd() is .Some(fd) {
+        // Lets a full pty push back instead of freezing the UI.
+        let _ = try std.os.fcntl_nonblocking(fd, true)
+    }
+    let pid = child.process_id().raw()
+    let now = std.sys.Clock.now()
+    m.live.push_linear(Live {
+        id: req.id,
+        pty: child,
+        log: (try open_log(req.log_path)).ok(),
+        log_written: 0,
+        log_cap: req.log_cap,
+        scanner: Scanner.new(),
+        outbox: std.bytes.Bytes.new(),
+        prime: .Some(prime_line(req.justfile, req.recipe, req.args)),
+        stand_in: shown_line(req.justfile, req.recipe, req.args),
+        reveal_at_ns: .None,
+        started_ns: now,
+        last_output_ns: .None,
+        exit_reported: false,
+    })
+    m.screens.push(Screen {
+        id: req.id,
+        term: vt.Terminal.with_config(vt.Config {
+            size: vt.GridSize { rows: req.size.rows.to_u64(), cols: req.size.cols.to_u64() },
+            scrollback: .Lines(SCROLLBACK_LINES),
+            color_scheme: .Dark,
+        }),
+    })
+    lazyjust.app.SessionMeta {
+        id: req.id,
+        recipe_name: req.recipe.clone(),
+        started_ns: now,
+        log_path: req.log_path.clone(),
+        pid: .Some(pid),
+    }
+}
+
+/// Adds the descriptors to poll, and what to poll them for, after the `used` slots already taken.
+/// Returns the number of slots in use. Sessions that do not fit are still served by `pump`.
+pub fn Manager.poll_into(m: Manager, mut batch: std.os.PollBatch, used: u64) -> u64 {
+    let n = used
+    for l in m.live.view_linear() {
+        if n == batch.items.len() { break }
+        if l.pty.wait_handle().as_raw_fd() is .Some(fd) {
+            let events: i16 = if l.outbox.is_empty() { std.os.POLLIN } else { std.os.POLLIN | std.os.POLLOUT }
+            batch.items[n] = std.os.PollFd { fd, events, revents: 0 }
+            n += 1
+        }
+    }
+    n
+}
+
+pub fn Manager.live_count(m: Manager) -> u64 { m.live.len_linear() }
+
+/// When `pump` next has something to do that no output announces: typing a recipe, or giving up
+/// on hiding what was typed.
+pub fn Manager.next_due_ns(m: Manager) -> Option<u64> {
+    let next: Option<u64> = .None
+    for l in m.live.view_linear() {
+        let at: u64 = if l.reveal_at_ns is .Some(t) { t } else if l.prime is .Some(_) { prime_at(l) } else { continue }
+        if next is .Some(n) && n <= at { continue }
+        next = .Some(at)
+    }
+    next
+}
+
+priv fn prime_at(l: Live) -> u64 {
+    let limit = l.started_ns + PRIME_LIMIT_NS
+    if l.last_output_ns is .Some(t) { std.num.min(t + PRIME_IDLE_NS, limit) } else { limit }
+}
+
+/// Moves whatever is ready between the sessions, their screens and their logs, types recipes
+/// that are due, and reports what happened. Never waits.
+pub fn Manager.pump(mut m: Manager, mut events: Vec<Event>)
+    needs { std.sys.Fs, std.sys.Clock, pty.PtySys, std.os.Libc }
+{
+    let i: u64 = 0
+    while i < m.live.len_linear() {
+        let id = m.live[i].id
+        let output = std.bytes.Bytes.new()
+        let open = read_ready(mut m.live[i], mut output)
+        if !output.is_empty() { m.live[i].last_output_ns = .Some(std.sys.Clock.now()) }
+        let scanned = m.live[i].scanner.scan(output.view_of())
+        if m.live[i].reveal_at_ns is .Some(at) {
+            if !m.live[i].scanner.is_hiding() {
+                m.live[i].reveal_at_ns = .None
+            } else if std.sys.Clock.now() >= at {
+                scanned.text.push_bytes(m.live[i].scanner.reveal().view_of())
+                m.live[i].reveal_at_ns = .None
+            }
+        }
+        if !open { scanned.text.push_bytes(m.live[i].scanner.finish().view_of()) }
+        if !scanned.text.is_empty() {
+            write_log(mut m.live[i], scanned.text.view_of())
+            show(mut m.screens, mut m.live[i], scanned.text.view_of())
+            events.push(.Output(id))
+        }
+        for code in scanned.codes { events.push(.RecipeExited { id, code }) }
+
+        if !open {
+            let gone: Live = try { m.live.remove(i)? } catch { NotFound { .. } => return }
+            let reported = gone.exit_reported
+            let code = close_live(move gone)
+            if !reported { events.push(.SessionExited { id, code }) }
+            continue
+        }
+        if m.live[i].prime is .Some(line) && std.sys.Clock.now() >= prime_at(m.live[i]) {
+            let typed = "$line\r"
+            m.live[i].prime = .None
+            m.live[i].outbox.push_bytes(typed)
+            let stand_in = m.live[i].stand_in.clone()
+            m.live[i].scanner.hide_echo(stand_in)
+            m.live[i].reveal_at_ns = .Some(std.sys.Clock.now() + ECHO_LIMIT_NS)
+        }
+        flush(mut m.live[i])
+        i += 1
+    }
+}
+
+/// Reports shells that have exited while something they started still holds the pty open.
+pub fn Manager.reap(mut m: Manager, mut events: Vec<Event>) needs { pty.PtySys } {
+    for i in 0..m.live.len_linear() {
+        if m.live[i].exit_reported { continue }
+        if m.live[i].pty.try_wait() is .Some(status) {
+            m.live[i].exit_reported = true
+            events.push(.SessionExited { id: m.live[i].id, code: exit_code(status) })
+        }
+    }
+}
+
+/// Appends everything there is to read, up to the per-turn limit. False once the pty is closed.
+priv fn read_ready(mut l: Live, mut into: std.bytes.Bytes) -> bool needs { pty.PtySys, std.os.Libc } {
+    while into.len() < MAX_READ_PER_TURN {
+        let n: u64 = try { l.pty.read_within(mut into, std.time.Duration { ns: 0 })? } catch {
+            std.sys.IoError { kind, .. } => return kind is .TimedOut | .WouldBlock,
+        }
+        if n == 0 { return false }
+    }
+    true
+}
+
+/// Draws output on the session's screen and queues the answers to any queries in it. Shell
+/// startup files that ask for the cursor position wait forever without one.
+priv fn show(mut screens: Vec<Screen>, mut l: Live, bytes: [u8]) {
+    let id = l.id
+    let .Some(at) = screens.find_index({ s => s.id == id }) else { return }
+    screens[at].term.feed(bytes)
+    let events: Vec<vt.Event> = []
+    screens[at].term.drain_events(mut events)
+    for e in events {
+        if e is .Reply(answer) { l.outbox.push_bytes(answer.view_of()) }
+    }
+}
+
+/// Logs output until the size cap is reached.
+priv fn write_log(mut l: Live, bytes: [u8]) needs { std.sys.Fs } {
+    if l.log_written + bytes.len() > l.log_cap { return }
+    if l.log is .Some(fd) && (try std.sys.Fs.write_all(fd, bytes)) is .Ok(_) { l.log_written += bytes.len() }
+}
+
+/// Offers the queued input to the pty and keeps what it does not take.
+priv fn flush(mut l: Live) needs { pty.PtySys, std.os.Libc } {
+    let sent: u64 = 0
+    while sent < l.outbox.len() {
+        let n: u64 = try { l.pty.write_some(l.outbox.view_of()[sent..])? } catch {
+            std.sys.IoError { kind, .. } => {
+                // Nobody will ever read the rest.
+                if !(kind is .WouldBlock) { l.outbox.clear() }
+                break
+            },
+        }
+        sent += n
+    }
+    l.outbox.consume(std.num.min(sent, l.outbox.len()))
+}
+
+/// Queues `bytes` as input for the session.
+pub fn Manager.write(mut m: Manager, id: u64, bytes: [u8]) needs { pty.PtySys, std.os.Libc } {
+    if m.live_index(id) is .Some(i) {
+        m.live[i].outbox.push_bytes(bytes)
+        flush(mut m.live[i])
+    }
+}
+
+priv fn Manager.live_index(m: Manager, id: u64) -> Option<u64> {
+    for i in 0..m.live.len_linear() {
+        if m.live[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Manager.screen_index(m: Manager, id: u64) -> Option<u64> { m.screens.find_index({ s => s.id == id }) }
+
+pub fn Manager.resize(mut m: Manager, size: pty.WinSize) needs { pty.PtySys } {
+    for s in mut m.screens { s.term.resize(size.rows.to_u64(), size.cols.to_u64()) }
+    for l in m.live.view_linear() { let _ = try l.pty.resize(size) }
+}
+
+/// Ends the session's process. Its screen stays until `forget`.
+pub fn Manager.kill(mut m: Manager, id: u64) needs { std.sys.Fs, std.sys.Clock, pty.PtySys, std.os.Libc } {
+    let .Some(i) = m.live_index(id) else { return }
+    let gone: Live = try { m.live.remove(i)? } catch { NotFound { .. } => return }
+    hang_up(mut gone)
+    let deadline = std.sys.Clock.now() + HANGUP_GRACE_MS * 1000000
+    await_exit(mut gone, deadline)
+    let _ = close_live(move gone)
+}
+
+/// Drops a session's screen.
+pub fn Manager.forget(mut m: Manager, id: u64) { m.screens.retain { s => s.id != id } }
+
+/// Ends every session. All are told to hang up first, so the grace period is shared.
+pub fn Manager.close(move m: Manager) needs { std.sys.Fs, std.sys.Clock, pty.PtySys, std.os.Libc } {
+    for i in 0..m.live.len_linear() { hang_up(mut m.live[i]) }
+    let deadline = std.sys.Clock.now() + HANGUP_GRACE_MS * 1000000
+    let Manager { live, .. } = move m
+    live.drain_with { move l =>
+        await_exit(mut l, deadline)
+        let _ = close_live(move l)
+    }
+}
+
+priv fn hang_up(mut l: Live) needs { pty.PtySys } { let _ = try l.pty.signal(.Hangup) }
+
+priv fn await_exit(mut l: Live, deadline: u64) needs { std.sys.Clock, pty.PtySys } {
+    while l.pty.try_wait() is .None && std.sys.Clock.now() < deadline {
+        std.sys.Clock.sleep(std.time.Duration { ns: 5000000 })
+    }
+}
+
+/// Closes the pty and the log and returns the exit code, killing a process that is still there.
+priv fn close_live(move l: Live) -> i32 needs { std.sys.Fs, pty.PtySys, std.os.Libc } {
+    let Live { pty: child, log, .. } = move l
+    if move log is .Some(fd) { std.sys.close_quiet(move fd) }
+    exit_code(child.kill_and_close())
+}
+
+/// Like a shell, reports death by signal `n` as `128 + n`.
+priv fn exit_code(status: pty.ExitStatus) -> i32 {
+    match status {
+        .Exited(code) => code.to_i32(),
+        .Signaled(n) => 128 + n.to_i32(),
+        .Unknown => -1,
+    }
+}

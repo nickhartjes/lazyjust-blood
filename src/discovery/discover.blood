@@ -1,0 +1,115 @@
+/// Finds justfiles under the given folders and loads their recipes through `just --dump`.
+namespace lazyjust.discovery
+
+/// `just` is not on PATH, or does not run.
+@derive(Copy, Show)
+pub struct JustNotFound {}
+
+pub struct Found {
+    /// Sorted by path.
+    pub justfiles: Vec<lazyjust.app.Justfile>
+    pub errors: Vec<lazyjust.app.LoadError>
+    /// Index of the justfile to open first: the pinned one if it loaded, else 0.
+    pub active: u64
+}
+
+/// Loads every justfile under `path`, under the folder of the pinned `justfile`, or under the
+/// current folder when neither is given.
+pub fn discover(path: Option<str>, justfile: Option<str>) -> Found
+    needs { std.sys.Fs, std.sys.Process }
+    fails { JustNotFound, std.sys.IoError }
+{
+    ensure_just()?
+    let cwd = std.sys.Fs.resolve(".")?
+    let paths = justfiles_under(roots(path, justfile, cwd))
+    let pinned: Option<str> = if justfile is .Some(p) { .Some(absolutize(p, cwd)) } else { .None }
+    if pinned is .Some(p) && !paths.contains(p) {
+        paths.push(p.clone())
+        paths.sort()
+    }
+
+    let found = Found { justfiles: [], errors: [], active: 0 }
+    for p in paths {
+        match load(p) {
+            .Ok(jf) => {
+                if pinned == .Some(p.clone()) { found.active = found.justfiles.len() }
+                found.justfiles.push(jf.clone())
+            },
+            .Err(message) => found.errors.push(lazyjust.app.LoadError { path: p.clone(), message: message.clone() }),
+        }
+    }
+    found
+}
+
+priv fn ensure_just() needs { std.sys.Process } fails { JustNotFound } {
+    let cmd = std.sys.command("just")
+    std.sys.arg(mut cmd, "--version")
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => fail JustNotFound {} }
+    if !(out.status is .Code(0)) { fail JustNotFound {} }
+}
+
+/// Makes `path` absolute against `cwd` without touching the disk, so that a shell started in
+/// another folder still finds it.
+pub fn absolutize(path: str, cwd: str) -> str {
+    std.path.normalize(if std.path.is_abs(path) { path.clone() } else { std.path.join(cwd, path) })
+}
+
+/// The absolute folders to search, without repeats.
+pub fn roots(path: Option<str>, justfile: Option<str>, cwd: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if path is .Some(p) { out.push(absolutize(p, cwd)) }
+    if justfile is .Some(p) {
+        let file = absolutize(p, cwd)
+        let dir: str = (std.path.parent_view(file) ?? "/").to_owned()
+        if !out.contains(dir) { out.push(dir) }
+    }
+    if out.is_empty() { out.push(cwd.clone()) }
+    out
+}
+
+/// Every justfile below `roots`, sorted. `.gitignore` files apply even outside a repository,
+/// hidden files count, and folders that hold dependencies or build output are skipped.
+pub fn justfiles_under(roots: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let options = walk.Options.new(roots)
+    options.hidden = true
+    options.gitignore = .Always
+    options.ignore.no_ignore_global = true
+    options.ignore.no_ignore_exclude = true
+    options.excludes = [walk.Glob.parse(name) for name in ["node_modules", "target", "dist", ".git"]]
+    let walker = walk.Walk.new(options)
+    let out: Vec<str> = []
+    while walker.next() is .Some(entry) {
+        if entry.kind is .File && is_justfile_name(entry.name) && !out.contains(entry.path) {
+            out.push(entry.path.clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+pub fn is_justfile_name(name: str) -> bool {
+    name == "justfile" || name == "Justfile" || name == ".justfile" || name.ends_with(".just")
+}
+
+/// Loads one justfile, or says why it could not.
+pub fn load(path: str) -> Result<lazyjust.app.Justfile, str> needs { std.sys.Process } {
+    let cmd = std.sys.command("just")
+    for a in ["--justfile", path.clone(), "--dump", "--dump-format=json"] { std.sys.arg(mut cmd, a) }
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, .. } => return .Err("failed to invoke just on $path: ${std.sys.IoKind.message(kind)}"),
+    }
+    let code: i32 = match out.status {
+        .Code(c) => c.to_i32(),
+        .Signal(n) => 128 + n.to_i32(),
+        .Unknown => -1,
+    }
+    if code != 0 { return .Err("just --dump failed for $path (exit $code): ${out.stderr}") }
+    let recipes = parse_dump(out.stdout) catch {
+        BadDump { why } => return .Err("failed to parse just --dump output for $path: $why"),
+    }
+    let groups: Vec<str> = []
+    for r in recipes {
+        if r.group is .Some(g) && !groups.contains(g) { groups.push(g.clone()) }
+    }
+    .Ok(lazyjust.app.Justfile { path: path.clone(), recipes, groups })
+}

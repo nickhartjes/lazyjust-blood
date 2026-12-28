@@ -1,0 +1,30 @@
+/// Glyph sets for the recipe list.
+namespace lazyjust.ui
+
+@derive(Copy, Eq, Show)
+pub enum IconStyle { Round, Ascii, None }
+
+pub struct Glyphs {
+    pub unselected: str
+    pub running: str
+    pub cursor: str
+}
+
+/// Reads a config value, ignoring ASCII case.
+pub fn IconStyle.parse(s: str) -> Option<IconStyle> {
+    match std.text.ascii_lower_str(s) {
+        "round" => .Some(.Round),
+        "ascii" => .Some(.Ascii),
+        "none" => .Some(.None),
+        _ => .None,
+    }
+}
+
+pub fn IconStyle.glyphs(s: IconStyle) -> Glyphs {
+    match s {
+        .Round => Glyphs { unselected: "○", running: "●", cursor: "▶" },
+        .Ascii => Glyphs { unselected: "o", running: "*", cursor: ">" },
+        // Without glyphs the cursor still needs a mark.
+        .None => Glyphs { unselected: " ", running: "", cursor: "▶" },
+    }
+}

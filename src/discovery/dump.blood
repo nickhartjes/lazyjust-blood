@@ -1,0 +1,109 @@
+/// Reads the JSON that `just --dump --dump-format=json` prints.
+namespace lazyjust.discovery
+
+/// The dump is not JSON, or lacks something every recipe has.
+@derive(Eq, Show)
+pub struct BadDump { pub why: str }
+
+/// The public recipes, sorted by group and then name; ungrouped ones come first.
+pub fn parse_dump(json: str) -> Vec<lazyjust.app.Recipe> fails { BadDump } {
+    let doc = std.json.Value.parse(json) catch { _ => fail BadDump { why: "not valid JSON" } }
+    let .Some(raw) = doc.get_view("recipes") else { fail BadDump { why: "no `recipes`" } }
+    let out: Vec<lazyjust.app.Recipe> = []
+    if raw is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if (values[i].get_view("private") is .Some(p)) && p.as_bool() == .Some(true) { continue }
+            out.push(recipe(keys[i], values[i])?)
+        }
+    } else {
+        fail BadDump { why: "`recipes` is not an object" }
+    }
+    out.sort_by { a, b =>
+        let by_group = (a.group ?? "").cmp(b.group ?? "")
+        if by_group is .Equal { a.name.cmp(b.name) } else { by_group }
+    }
+    out
+}
+
+priv fn recipe(name: str, raw: std.json.Value) -> lazyjust.app.Recipe fails { BadDump } {
+    let doc = str_at(raw, "doc")
+    lazyjust.app.Recipe {
+        name: name.clone(),
+        group: group_of(raw),
+        params: [param(p, name)? for p in items(raw, "parameters")],
+        dependencies: [str_at(d, "recipe") ?? "" for d in items(raw, "dependencies")],
+        doc: if doc == .Some("") { .None } else { doc },
+        command_preview: std.text.join([line_text(l) for l in items(raw, "body")], "\n"),
+    }
+}
+
+priv fn param(raw: std.json.Value, owner: str) -> lazyjust.app.Param fails { BadDump } {
+    let .Some(name) = str_at(raw, "name") else { fail BadDump { why: "a parameter of `$owner` has no name" } }
+    let variadic = match str_at(raw, "kind") ?? "singular" {
+        "plus" | "star" => true,
+        _ => false,
+    }
+    lazyjust.app.Param {
+        name,
+        // `just` prints a computed default (`x=env("HOME")`) as an expression tree.
+        default: str_at(raw, "default"),
+        computed_default: (raw.get_view("default") is .Some(d)) && d.is_array(),
+        kind: if variadic { .Variadic } else { .Positional },
+    }
+}
+
+priv fn str_at(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(found) = v.get_view(key) else { return .None }
+    found.as_str()
+}
+
+/// The elements of the array under `key`; a missing key is an empty array.
+priv fn items(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let .Some(list) = v.get_view(key) else { return [] }
+    elements(list)
+}
+
+priv fn elements(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..(if v.is_array() { v.len() } else { 0 }) {
+        if v.at_view(i) is .Some(e) { out.push(e.to_owned()) }
+    }
+    out
+}
+
+/// Attributes are `{"group": "ci"}`, or `"group('ci')"` from some older versions.
+priv fn group_of(raw: std.json.Value) -> Option<str> {
+    for a in items(raw, "attributes") {
+        if str_at(a, "group") is .Some(g) { return .Some(g) }
+        if a.as_str() is .Some(text) && text.starts_with("group(") {
+            return .Some(std.text.trim_matches(text, "group()'\"").clone())
+        }
+    }
+    .None
+}
+
+/// A body line is a string, or a list of strings and `["variable", "name"]` interpolations.
+priv fn line_text(line: std.json.Value) -> str {
+    if line.as_str() is .Some(text) { return text }
+    let out = ""
+    for part in elements(line) {
+        match part.as_str() {
+            .Some(text) => out.push(text),
+            .None => out.push("{{${interpolation(part)}}}"),
+        }
+    }
+    out
+}
+
+/// Names what `{{...}}` holds. `just` wraps the expression in a one-element list.
+priv fn interpolation(part: std.json.Value) -> str {
+    let parts = elements(part)
+    if parts.len() == 1 { return interpolation(parts[0]) }
+    let strings: Vec<str> = [p.as_str() ?? "…" for p in parts]
+    let name = strings.get_cloned(1) ?? "…"
+    match strings.get_cloned(0) ?? "" {
+        "variable" => name,
+        "call" => "$name(…)",
+        _ => "…",
+    }
+}

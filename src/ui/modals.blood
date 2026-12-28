@@ -1,0 +1,85 @@
+/// The boxes drawn over the main view.
+namespace lazyjust.ui
+
+pub fn draw_modals(mut g: terminal.Grid, screen: Rect, app: lazyjust.app.App) {
+    let theme = app.theme
+    match app.mode {
+        .Normal | .FilterInput => {},
+        .Help { scroll, origin } => draw_help(mut g, screen, scroll, origin, theme),
+        .Confirm { prompt, .. } => {
+            let fg = ink(theme, theme.fg)
+            let inner = draw_modal(mut g, screen.centered(52, 7), "confirm", theme)
+            draw_lines(mut g, inner, [[span(prompt, fg)], [], [span("[y]es     [n]o", fg)]], 0)
+        },
+        .ParamInput { row, values, cursor } => draw_params(mut g, screen, app, row, values, cursor),
+        .Dropdown { filter, cursor } => draw_dropdown(mut g, screen, app, filter, cursor),
+        .ErrorsList => draw_errors(mut g, screen, app),
+        .ThemePicker { highlighted, names, .. } => {
+            let inner = draw_modal(mut g, screen.inset(2, 2).centered(40, 60), "theme", theme)
+            draw_choices(mut g, inner, names, highlighted, "▸ ", theme)
+        },
+    }
+}
+
+priv fn draw_params(mut g: terminal.Grid, screen: Rect, app: lazyjust.app.App, row: u64, values: Vec<str>, cursor: u64) {
+    let .Some(recipe) = app.recipe_at(row) else { return }
+    let theme = app.theme
+    let fg = ink(theme, theme.fg)
+    let lines: Vec<Vec<Span>> = [[span("run ${recipe.name}:", fg)], []]
+    for i in 0..recipe.params.len() {
+        let mark = if i == cursor { ">" } else { " " }
+        lines.push([span("$mark ${recipe.params[i].name}: ${values.get_cloned(i) ?? ""}", fg)])
+    }
+    lines.push([])
+    lines.push([span("Tab next, Enter run, Esc cancel", ink(theme, theme.dim))])
+    // Grows with the parameters, as far as the screen allows; past that it follows the cursor.
+    let inner = draw_modal(mut g, screen.centered(60, std.num.max(12, lines.len() + 4)), "params", theme)
+    draw_lines(mut g, inner, lines, scroll_to(.Some(cursor + 2), lines.len(), inner.h))
+}
+
+priv fn draw_dropdown(mut g: terminal.Grid, screen: Rect, app: lazyjust.app.App, filter: str, cursor: u64) {
+    let w = std.num.clamp(lazyjust.app.sat_sub(screen.w, 4), 40, 100)
+    let inner = draw_modal(mut g, screen.centered(w, 14), "justfile: /$filter", app.theme)
+    let paths: Vec<str> = [
+        shorten_path(app.justfiles[i].path, app.home, inner.w) for i in lazyjust.app.filtered_justfiles(app, filter)
+    ]
+    draw_choices(mut g, inner, paths, cursor, "", app.theme)
+}
+
+/// Draws one choice per row and scrolls just enough to show the chosen one.
+priv fn draw_choices(
+    mut g: terminal.Grid,
+    r: Rect,
+    choices: Vec<str>,
+    chosen: u64,
+    mark: str,
+    theme: lazyjust.theme.Theme,
+) {
+    if choices.is_empty() || r.h == 0 { return }
+    let at = std.num.min(chosen, choices.len() - 1)
+    let skip = lazyjust.app.sat_sub(at + 1, r.h)
+    let blank = std.text.repeat(" ", mark.str_width())
+    for i in skip..std.num.min(choices.len(), skip + r.h) {
+        let y = r.y + i - skip
+        if i == at {
+            fill(mut g, Rect { x: r.x, y, w: r.w, h: 1 }, selection(theme))
+            draw_spans(mut g, r, y, [span("$mark${choices[i]}", selection(theme))])
+        } else {
+            draw_spans(mut g, r, y, [span("$blank${choices[i]}", ink(theme, theme.fg))])
+        }
+    }
+}
+
+priv fn draw_errors(mut g: terminal.Grid, screen: Rect, app: lazyjust.app.App) {
+    let theme = app.theme
+    let fg = ink(theme, theme.fg)
+    let lines: Vec<Vec<Span>> = [[span("${app.startup_errors.len()} justfile(s) failed to load:", fg)], []]
+    for e in app.startup_errors {
+        lines.push([span(e.path, ink(theme, theme.accent))])
+        for l in std.text.lines(e.message) { lines.push([span("  $l", fg)]) }
+        lines.push([])
+    }
+    lines.push([span("Esc / q / e to close", ink(theme, theme.dim))])
+    let inner = draw_modal(mut g, screen.centered(80, 20), "load errors", theme)
+    draw_lines(mut g, inner, wrap_lines(lines, inner.w), 0)
+}

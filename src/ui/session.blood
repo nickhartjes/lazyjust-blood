@@ -1,0 +1,121 @@
+/// The right-hand pane while a session is shown: a status line and the session's screen.
+namespace lazyjust.ui
+
+pub fn draw_session(
+    mut g: terminal.Grid,
+    r: Rect,
+    screen: lazyjust.session.Screen,
+    meta: lazyjust.app.SessionMeta,
+    focused: bool,
+    theme: lazyjust.theme.Theme,
+    now_ns: u64,
+) {
+    draw_spans(mut g, r, r.y, header_line(meta, theme, now_ns, r.w))
+    if r.h < 3 || r.w == 0 { return }
+    // One blank row under the header, and the last column for the scrollbar.
+    let body = Rect { x: r.x, y: r.y + 2, w: r.w - 1, h: r.h - 2 }
+    draw_screen(mut g, body, screen.term, theme)
+
+    let history = screen.term.scrollback_len()
+    let offset = screen.term.viewport_offset()
+    draw_scrollbar(mut g, Rect { x: r.x + r.w - 1, y: body.y, w: 1, h: body.h }, history + body.h, history - offset, theme)
+
+    let cursor = screen.term.cursor()
+    if focused && cursor.visible && meta.status.is_live() && offset == 0 && cursor.row < body.h && cursor.col < body.w {
+        terminal.set_cursor(mut g, body.x + cursor.col, body.y + cursor.row, true)
+    }
+}
+
+pub fn header_line(meta: lazyjust.app.SessionMeta, theme: lazyjust.theme.Theme, now_ns: u64, width: u64) -> Vec<Span> {
+    let elapsed = elapsed_text(lazyjust.app.sat_sub(now_ns, meta.started_ns) / 1000000000)
+    let (mark, color, label): (str, terminal.Color, str) = match meta.status {
+        .Running => ("●", theme.running, "running · $elapsed"),
+        .Exited(code) => if code == 0 {
+            ("✓", theme.success, "done · $elapsed")
+        } else {
+            ("✗", theme.error, "exit $code · $elapsed")
+        },
+        .ShellAfterExit(code) => ("⌁", theme.info, "shell (exited $code) · press ^D to close"),
+    }
+    let dim = ink(theme, theme.dim)
+    let out: Vec<Span> = [
+        span(meta.recipe_name, bold(ink(theme, theme.fg))),
+        span("  ", dim),
+        span(mark, ink(theme, color)),
+        span(" ", dim),
+        span(label, dim),
+    ]
+    let info: str = if meta.pid is .Some(pid) { "pid $pid · logs ↗" } else { "logs ↗" }
+    let used = spans_width(out)
+    // At least two columns between the two halves; on a narrow pane the right one gives way.
+    if used + 2 + info.str_width() <= width {
+        out.push(span(std.text.repeat(" ", width - used - info.str_width()), dim))
+        out.push(span(info, dim))
+    } else if used + 2 < width {
+        out.push(span("  $info", dim))
+    }
+    out
+}
+
+pub fn elapsed_text(seconds: u64) -> str {
+    if seconds < 60 {
+        "${seconds}s"
+    } else if seconds < 3600 {
+        "${seconds / 60}m"
+    } else {
+        "${seconds / 3600}h"
+    }
+}
+
+/// Copies the session's screen, with the theme's colours where the program set none.
+priv fn draw_screen(mut g: terminal.Grid, r: Rect, term: vt.Terminal, theme: lazyjust.theme.Theme) {
+    for row in 0..r.h {
+        for col in 0..r.w {
+            // A column covered by the wide character to its left.
+            if term.cell(row, col).width() is .WideTail { continue }
+            let style = cell_style(term.style_at(row, col), theme)
+            let _ = terminal.put_str_clipped(mut g, r.x + col, r.y + row, r.w - col, cell_text(term, row, col), style)
+        }
+    }
+}
+
+/// `grapheme_at` only knows characters made of several code points; a single one is in the cell.
+priv fn cell_text(term: vt.Terminal, row: u64, col: u64) -> str {
+    match term.cell(row, col).content() {
+        .Scalar(c) => std.text.from_scalar(c),
+        .Grapheme(_) => term.grapheme_at(row, col),
+        .Empty | .BgPalette(_) | .BgRgb { .. } => " ",
+    }
+}
+
+priv fn cell_style(s: vt.Style, theme: lazyjust.theme.Theme) -> terminal.Style {
+    let attr = terminal.ATTR_NONE
+    if s.has_attr(vt.ATTR_BOLD) { attr = terminal.attr_with(attr, terminal.ATTR_BOLD) }
+    if s.has_attr(vt.ATTR_DIM) { attr = terminal.attr_with(attr, terminal.ATTR_DIM) }
+    if s.has_attr(vt.ATTR_ITALIC) { attr = terminal.attr_with(attr, terminal.ATTR_ITALIC) }
+    if s.has_attr(vt.ATTR_UNDERLINE) { attr = terminal.attr_with(attr, terminal.ATTR_UNDERLINE) }
+    if s.has_attr(vt.ATTR_REVERSE) { attr = terminal.attr_with(attr, terminal.ATTR_REVERSE) }
+    if s.has_attr(vt.ATTR_HIDDEN) { attr = terminal.attr_with(attr, terminal.ATTR_HIDDEN) }
+    if s.has_attr(vt.ATTR_STRIKE) { attr = terminal.attr_with(attr, terminal.ATTR_STRIKE) }
+    terminal.style_full(cell_color(s.fg()) ?? theme.fg, cell_color(s.bg()) ?? theme.bg, attr)
+}
+
+priv fn cell_color(c: vt.Color) -> Option<terminal.Color> {
+    match c {
+        .Default => .None,
+        .Indexed(i) => .Some(if i < 16 { terminal.ansi(i) } else { terminal.palette(i) }),
+        .Rgb { r, g, b } => .Some(terminal.rgb(r, g, b)),
+    }
+}
+
+/// Draws a bar for `total` lines of which `r.h` are visible, starting at line `top`.
+pub fn draw_scrollbar(mut g: terminal.Grid, r: Rect, total: u64, top: u64, theme: lazyjust.theme.Theme) {
+    if r.h == 0 || total <= r.h { return }
+    let size = std.num.max(r.h * r.h / total, 1)
+    // Rounded so that the last line reaches the bottom.
+    let start = top * (r.h - size) / (total - r.h)
+    for i in 0..r.h {
+        let thumb = i >= start && i < start + size
+        terminal.put_grapheme(mut g, r.x, r.y + i, "│", ink(theme, if thumb { theme.accent } else { theme.dim }))
+    }
+}

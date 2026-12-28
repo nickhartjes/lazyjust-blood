@@ -1,0 +1,34 @@
+/// Turns key presses into the bytes a program in a session expects.
+namespace lazyjust.input
+
+/// The bytes for `k`, in whatever form the program running in `term` asked for.
+pub fn encode_key(k: Key, term: vt.Terminal) -> std.bytes.Bytes {
+    let text = k.text() ?? ""
+    // `.Both`: whatever Alt means on the user's keyboard, their terminal has already settled it.
+    term.encode_key(vt.KeyEvent {
+        key: vt_key(k.code),
+        // A typed character already has its shift applied.
+        mods: vt.KeyMods { shift: k.shift() && text.is_empty(), alt: k.alt(), ctrl: k.ctrl() },
+        text,
+    }, .Both)
+}
+
+priv fn vt_key(code: u32) -> vt.Key {
+    match code {
+        KEY_TAB => .Tab,
+        KEY_ENTER => .Enter,
+        KEY_ESCAPE => .Escape,
+        KEY_BACKSPACE => .Backspace,
+        KEY_INSERT => .Insert,
+        KEY_DELETE => .Delete,
+        KEY_LEFT => .Left,
+        KEY_RIGHT => .Right,
+        KEY_UP => .Up,
+        KEY_DOWN => .Down,
+        KEY_PAGE_UP => .PageUp,
+        KEY_PAGE_DOWN => .PageDown,
+        KEY_HOME => .Home,
+        KEY_END => .End,
+        _ => if code >= KEY_F1 && code <= KEY_F12 { .F((code - KEY_F1 + 1).to_u8()) } else { .Char(code) },
+    }
+}

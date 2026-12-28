@@ -1,0 +1,82 @@
+namespace lazyjust.theme
+
+const OCEAN: str = r##"name = "Ocean"
+bg = "#000001"
+fg = "#ffffff"
+dim = "gray"
+accent = "cyan"
+highlight = "dark_gray"
+selected_fg = "white"
+success = "green"
+warn = "yellow"
+error = "red"
+running = "blue"
+info = "cyan"
+badge_bg = "dark_gray"
+badge_fg = "white"
+"##
+
+test "colours" {
+    assert parse_color("#89b4fa")? == terminal.rgb(137, 180, 250)
+    assert parse_color("#89B4FA")? == terminal.rgb(137, 180, 250)
+    assert parse_color("Blue")? == terminal.ansi(4)
+    assert parse_color("bright_red")? == terminal.ansi(9)
+    assert parse_color("light_red")? == terminal.ansi(9)
+    assert parse_color("21")? == terminal.palette(21)
+}
+
+test "what is not a colour is refused" {
+    // "#aé123" is seven bytes, like a real one.
+    for text in ["", "#abc", "#a\u{e9}123", "mauve", "256", "-1"] {
+        assert (try parse_color(text)) is .Err(.BadColor(_))
+    }
+}
+
+test "a theme needs every colour" {
+    let theme = parse_theme(OCEAN)?
+    assert theme.name == "Ocean" && theme.bg == terminal.rgb(0, 0, 1) && theme.dim == terminal.ansi(7)
+    let short = std.text.replace(OCEAN, "badge_fg = \"white\"\n", "")
+    assert (try parse_theme(short)) is .Err(.Missing(_))
+    assert (try parse_theme("broken = = =")) is .Err(.Toml { .. })
+}
+
+test "every bundled theme parses, and the constants match assets/" {
+    provide { std.sys.Host } {
+        for name in BUILTIN_NAMES {
+            assert builtin(name) is .Some(_)
+            assert builtin_source(name) == .Some(std.sys.Fs.read_text("assets/themes/$name.toml")?)
+        }
+        assert std.sys.Fs.list("assets/themes")?.len() == BUILTIN_NAMES.len()
+        assert lazyjust.config.TEMPLATE == std.sys.Fs.read_text("assets/config-template.toml")?
+        assert default_theme().name == "Tokyo Night"
+    }
+}
+
+test "user themes come first and are listed" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("lazyjust")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("themes")?
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/ocean.toml", OCEAN)?
+        std.sys.write_text("$dir/tokyo-night.toml", std.text.replace(OCEAN, "Ocean", "Shadowed"))?
+        std.sys.write_text("$dir/nord.toml", "broken = = =")?
+        std.sys.Env.Test.set("LAZYJUST_CONFIG_DIR", tmp.path())
+
+        let warnings: Vec<str> = []
+        assert resolve("ocean", mut warnings).name == "Ocean"
+        assert resolve("tokyo-night", mut warnings).name == "Shadowed"
+        assert warnings.is_empty()
+        assert resolve("nord", mut warnings).name == "Nord"
+        assert warnings.len() == 1
+        assert resolve("no-such-theme", mut warnings).name == "Tokyo Night"
+        assert warnings.len() == 2
+
+        let names = list()
+        assert names.contains("ocean") && names.contains("dracula")
+        assert names.len() == BUILTIN_NAMES.len() + 1
+        let sorted = names.clone()
+        sorted.sort()
+        assert names == sorted
+    }
+}

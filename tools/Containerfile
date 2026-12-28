@@ -1,0 +1,5 @@
+# Everything Blood needs to compile and test lazyjust, except Blood itself: see `just container`.
+FROM debian:trixie-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates clang git just libc6-dev lld python3 \
+    && rm -rf /var/lib/apt/lists/*

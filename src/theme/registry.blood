@@ -1,0 +1,50 @@
+/// Finds themes by name. A file in the user's theme folder shadows the bundled theme it is named after.
+namespace lazyjust.theme
+
+/// The theme called `name`, or the default one. What went wrong on the way is added to `warnings`.
+pub fn resolve(name: str, mut warnings: Vec<str>) -> Theme needs { std.sys.Fs, std.sys.Env } {
+    let path = std.path.join(lazyjust.config.themes_dir(), "$name.toml")
+    let source: Option<str> = (try std.sys.Fs.read_text(path)).ok()
+    if source is .Some(text) {
+        match try parse_theme(text) {
+            .Ok(theme) => return theme.clone(),
+            .Err(e) => warnings.push("user theme $path failed to parse, using the built-in: ${e.message()}"),
+        }
+    }
+    if builtin(name) is .Some(theme) { return theme.clone() }
+    warnings.push("theme \"$name\" not found, using $DEFAULT_NAME")
+    default_theme()
+}
+
+/// The bundled default. It always parses (`theme_tests.blood` checks), so the terminal's own
+/// colours are only a last resort.
+pub fn default_theme() -> Theme { builtin(DEFAULT_NAME) ?? terminal_theme() }
+
+priv fn terminal_theme() -> Theme {
+    let plain = terminal.Color.Default
+    Theme {
+        name: "Terminal",
+        bg: plain, fg: plain, dim: plain, accent: plain, highlight: plain, selected_fg: plain,
+        success: plain, warn: plain, error: plain, running: plain, info: plain,
+        badge_bg: plain, badge_fg: plain,
+    }
+}
+
+pub fn builtin(name: str) -> Option<Theme> {
+    let .Some(source) = builtin_source(name) else { return .None }
+    (try parse_theme(source)).ok()
+}
+
+/// Every theme name, bundled and the user's, sorted and without repeats.
+pub fn list() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let names: Vec<str> = [n.clone() for n in BUILTIN_NAMES]
+    let files: Vec<std.sys.DirEntry> = (try std.sys.Fs.list(lazyjust.config.themes_dir())).ok() ?? []
+    for f in files {
+        if f.name.ends_with(".toml") && f.name.len() > 5 {
+            let stem: str = f.name[0..f.name.len() - 5].clone()
+            if !names.contains(stem) { names.push(stem) }
+        }
+    }
+    names.sort()
+    names
+}

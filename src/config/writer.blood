@@ -1,0 +1,20 @@
+/// Writes one setting back without disturbing the rest of the user's file.
+namespace lazyjust.config
+
+/// Sets `[ui].theme` in the config file at `path`, creating the file if needed and keeping
+/// comments and other keys. Returns why it could not, if it could not.
+pub fn set_theme(path: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let text: str = if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { "" }
+        let edited = toml.set_string_with(text, "ui.theme", name, .V1_1)?
+        if std.path.parent_view(path) is .Some(dir) { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.write_text(path, edited)?
+        .None
+    } catch {
+        std.sys.IoError { path: at, kind } => .Some("$at: ${std.sys.IoKind.message(kind)}"),
+        std.Malformed { .. } => .Some("$path is not UTF-8"),
+        toml.EditError.Parse { error } => .Some("$path:${error.line}: ${error.msg}"),
+        toml.EditError.NotFound { path: key } => .Some("$path: no $key"),
+        toml.EditError.Conflict { path: key, msg } => .Some("$path: $key: $msg"),
+    }
+}

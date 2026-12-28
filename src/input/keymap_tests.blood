@@ -1,0 +1,55 @@
+namespace lazyjust.input
+
+priv fn key(code: u32) -> Key { Key { code } }
+
+priv fn ctrl(code: u32) -> Key { Key { code, mods: terminal.MOD_CTRL } }
+
+test "key codes agree with the terminal package" {
+    assert KEY_TAB == terminal.KEY_TAB && KEY_ENTER == terminal.KEY_ENTER
+    assert KEY_ESCAPE == terminal.KEY_ESCAPE && KEY_BACKSPACE == terminal.KEY_BACKSPACE
+    assert KEY_INSERT == terminal.KEY_INSERT && KEY_DELETE == terminal.KEY_DELETE
+    assert KEY_LEFT == terminal.KEY_LEFT && KEY_RIGHT == terminal.KEY_RIGHT
+    assert KEY_UP == terminal.KEY_UP && KEY_DOWN == terminal.KEY_DOWN
+    assert KEY_PAGE_UP == terminal.KEY_PAGE_UP && KEY_PAGE_DOWN == terminal.KEY_PAGE_DOWN
+    assert KEY_HOME == terminal.KEY_HOME && KEY_END == terminal.KEY_END
+    assert KEY_F1 == terminal.KEY_F1 && KEY_F12 == terminal.KEY_F1 + 11
+}
+
+test "normal mode" {
+    let m = lazyjust.app.Mode.Normal
+    assert action_for(key('q'), m) == .Some(.RequestQuit)
+    assert action_for(key('j'), m) == .Some(.CursorDown) && action_for(key(KEY_DOWN), m) == .Some(.CursorDown)
+    assert action_for(key('/'), m) == .Some(.EnterFilter)
+    assert action_for(key(KEY_ENTER), m) == .Some(.RunHighlighted(false))
+    assert action_for(Key { code: KEY_ENTER, mods: terminal.MOD_SHIFT }, m) == .Some(.RunHighlighted(true))
+    assert action_for(key('r'), m) == .Some(.RunHighlighted(true))
+    assert action_for(key('t'), m) == .Some(.OpenThemePicker)
+    assert action_for(ctrl('o'), m) == .Some(.FocusNextSession)
+    assert action_for(ctrl('q'), m) is .None && action_for(key('z'), m) is .None
+}
+
+test "Ctrl+C asks to quit everywhere" {
+    let modes: Vec<lazyjust.app.Mode> = [.Normal, .FilterInput, .ErrorsList, .Dropdown { filter: "", cursor: 0 }]
+    for m in modes { assert action_for(ctrl('c'), m) == .Some(.RequestQuit) }
+}
+
+test "typing goes to the text field" {
+    assert action_for(key('q'), .FilterInput) == .Some(.FilterText("q"))
+    assert action_for(key(0xe9), .FilterInput) == .Some(.FilterText("é"))
+    assert action_for(key(KEY_F1), .FilterInput) is .None
+    assert action_for(ctrl('a'), .FilterInput) is .None
+    let param = lazyjust.app.Mode.ParamInput { row: 0, values: [""], cursor: 0 }
+    assert action_for(key(' '), param) == .Some(.ParamText(" "))
+    assert action_for(key(KEY_TAB), param) == .Some(.ParamNext)
+}
+
+test "modals" {
+    let confirm = lazyjust.app.Mode.Confirm { prompt: "", on_accept: .QuitKillAll }
+    assert action_for(key('y'), confirm) == .Some(.AcceptConfirm)
+    assert action_for(key('n'), confirm) == .Some(.CancelConfirm)
+    assert action_for(key('x'), confirm) is .None
+    let help = lazyjust.app.Mode.Help { scroll: 0, origin: .ListFocus }
+    assert action_for(key(KEY_PAGE_DOWN), help) == .Some(.HelpScrollDown(10))
+    assert action_for(key('?'), help) == .Some(.CloseHelp)
+    assert action_for(key('e'), .ErrorsList) == .Some(.CloseErrors)
+}

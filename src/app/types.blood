@@ -1,0 +1,94 @@
+/// Domain types shared by every layer: justfiles, recipes, sessions and the UI mode.
+namespace lazyjust.app
+
+pub struct Justfile {
+    pub path: str
+    pub recipes: Vec<Recipe>
+    /// Group names in the order the recipe list shows them.
+    pub groups: Vec<str>
+}
+
+pub struct Recipe {
+    pub name: str
+    pub group: Option<str> = .None
+    pub params: Vec<Param> = []
+    pub dependencies: Vec<str> = []
+    pub doc: Option<str> = .None
+    pub command_preview: str = ""
+    /// Sessions started for this recipe, oldest first.
+    pub runs: Vec<u64> = []
+}
+
+pub struct Param {
+    pub name: str
+    pub default: Option<str> = .None
+    /// The default is an expression only `just` can evaluate, so there is no text to show.
+    pub computed_default: bool = false
+    pub kind: ParamKind = .Positional
+}
+
+@derive(Copy, Eq, Show)
+pub enum ParamKind { Positional, Variadic }
+
+@derive(Copy, Eq, Show)
+pub enum Status {
+    Running
+    /// The recipe finished; its shell is still open.
+    ShellAfterExit { code: i32 }
+    Exited { code: i32 }
+}
+
+/// Whether a process is still attached to the session.
+pub fn Status.is_live(s: Status) -> bool { s is .Running | .ShellAfterExit(_) }
+
+@derive(Copy, Eq, Show)
+pub enum Focus { List, Session }
+
+@derive(Copy, Eq, Show)
+pub enum ListMode { Active, All }
+
+/// Reads a config or command-line value; matching is case-sensitive by design.
+pub fn ListMode.parse(s: str) -> Option<ListMode> {
+    match s {
+        "active" => .Some(.Active),
+        "all" => .Some(.All),
+        _ => .None,
+    }
+}
+
+@derive(Eq, Show)
+pub enum Mode {
+    Normal
+    FilterInput
+    /// `row` is the list row the modal was opened for.
+    ParamInput { row: u64, values: Vec<str>, cursor: u64 }
+    Dropdown { filter: str, cursor: u64 }
+    Help { scroll: u64, origin: SectionId }
+    Confirm { prompt: str, on_accept: ConfirmAction }
+    ErrorsList
+    ThemePicker { original_name: str, highlighted: u64, names: Vec<str> }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ConfirmAction {
+    QuitKillAll
+    KillSession { id: u64 }
+    CloseSession { id: u64 }
+}
+
+pub struct SessionMeta {
+    pub id: u64
+    pub recipe_name: str
+    pub status: Status = .Running
+    pub unread: bool = true
+    /// Monotonic start time, in nanoseconds.
+    pub started_ns: u64 = 0
+    pub log_path: str = ""
+    pub pid: Option<u32> = .None
+}
+
+/// A justfile that could not be loaded, and why.
+pub struct LoadError {
+    pub path: str
+    pub message: str
+}

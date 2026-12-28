@@ -1,0 +1,44 @@
+/// The right-hand pane while no session is shown: what the selected recipe does.
+namespace lazyjust.ui
+
+pub fn draw_preview(mut g: terminal.Grid, r: Rect, app: lazyjust.app.App) {
+    if app.recipe_at_cursor() is .Some(recipe) {
+        draw_lines(mut g, r, wrap_lines(preview_lines(recipe, app.theme), r.w), 0)
+    }
+}
+
+priv fn preview_lines(recipe: lazyjust.app.Recipe, theme: lazyjust.theme.Theme) -> Vec<Vec<Span>> {
+    let fg = ink(theme, theme.fg)
+    let dim = ink(theme, theme.dim)
+    let lines: Vec<Vec<Span>> = [[span(recipe.name, bold(fg))]]
+    if recipe.doc is .Some(doc) { lines.push([span("  $doc", dim)]) }
+
+    if !recipe.dependencies.is_empty() {
+        lines.push([])
+        lines.push([span("  depends on", dim)])
+        for d in recipe.dependencies {
+            lines.push([span("    ", fg), span("▸ ", ink(theme, theme.success)), span(d, fg)])
+        }
+    }
+
+    lines.push([])
+    lines.push([span("  command", dim)])
+    let first = true
+    for command in std.text.lines(recipe.command_preview) {
+        let lead = if first { span("$$ ", ink(theme, theme.info)) } else { span("  ", fg) }
+        lines.push([span("    ", fg), lead, span(command, fg)])
+        first = false
+    }
+
+    if !recipe.params.is_empty() {
+        lines.push([])
+        lines.push([span("  params", dim)])
+        for p in recipe.params {
+            let line: Vec<Span> = [span("    ", fg), span(p.name, fg)]
+            if p.default is .Some(value) { line.push(span("  (default: $value)", dim)) }
+            if p.computed_default { line.push(span("  (default: computed by just)", dim)) }
+            lines.push(line)
+        }
+    }
+    lines
+}

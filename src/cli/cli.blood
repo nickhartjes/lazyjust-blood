@@ -1,0 +1,112 @@
+/// The command line.
+namespace lazyjust.cli
+
+/// Kept equal to the version in package.blood.
+pub const VERSION: str = "0.1.0"
+
+pub const USAGE: str = """
+Terminal UI for just
+
+Usage: lazyjust [OPTIONS] [PATH]
+       lazyjust config path
+       lazyjust config init
+
+Arguments:
+  [PATH]  Project root to scan [default: the current folder]
+
+Commands:
+  config path  Print the path to the config file
+  config init  Write a commented example config; never overwrites one
+
+Options:
+      --justfile <FILE>    Open FILE first; also searches its folder
+      --list-mode <MODE>   Recipe list for this run: active or all
+      --log-level <LEVEL>  off, error, warn, info, debug or trace [default: warn]
+  -h, --help               Print help
+  -V, --version            Print version
+"""
+
+pub enum Command {
+    Run { options: Options }
+    ConfigPath
+    ConfigInit
+    Help
+    Version
+}
+
+@derive(Eq, Show)
+pub struct Options {
+    pub path: Option<str> = .None
+    pub justfile: Option<str> = .None
+    /// Whether warnings are written to the application log.
+    pub log_warnings: bool = true
+    pub list_mode: Option<lazyjust.app.ListMode> = .None
+}
+
+/// The arguments make no sense; `message` says why.
+@derive(Eq, Show)
+pub struct UsageError { pub message: str }
+
+/// Reads the arguments, program name left out.
+pub fn parse(args: Vec<str>) -> Command fails { UsageError } {
+    let options = Options {}
+    let only_paths = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if only_paths || !arg.starts_with("-") || arg == "-" {
+            if arg == "config" && !only_paths && options.path is .None { return config_command(args, i)? }
+            if options.path is .Some(_) { fail UsageError { message: "unexpected argument '$arg'" } }
+            options.path = .Some(arg.clone())
+            continue
+        }
+        if arg == "--" {
+            only_paths = true
+            continue
+        }
+        if arg == "-h" || arg == "--help" { return .Help }
+        if arg == "-V" || arg == "--version" { return .Version }
+
+        // Everything left takes a value: `--name value` or `--name=value`.
+        let eq: Option<u64> = (try std.text.find(arg, "=")).ok()
+        let name: str = if eq is .Some(at) { arg[0..at].clone() } else { arg.clone() }
+        if !(name == "--justfile" || name == "--list-mode" || name == "--log-level") {
+            fail UsageError { message: "unexpected argument '$name'" }
+        }
+        let value: str = if eq is .Some(at) { arg[at + 1..arg.len()].clone() } else { args.get_cloned(i) ?? "" }
+        if eq is .None { i += 1 }
+        if value.is_empty() { fail UsageError { message: "a value is required for '$name'" } }
+        match name {
+            "--justfile" => options.justfile = .Some(value),
+            "--list-mode" => {
+                let .Some(mode) = lazyjust.app.ListMode.parse(value) else {
+                    fail UsageError { message: "invalid value '$value' for '$name': use active or all" }
+                }
+                options.list_mode = .Some(mode)
+            },
+            _ => options.log_warnings = logs_warnings(value)?,
+        }
+    }
+    .Run(options)
+}
+
+priv fn config_command(args: Vec<str>, at: u64) -> Command fails { UsageError } {
+    let action = args.get_cloned(at) ?? ""
+    if args.len() > at + 1 { fail UsageError { message: "unexpected argument '${args[at + 1]}'" } }
+    match action {
+        "path" => .ConfigPath,
+        "init" => .ConfigInit,
+        "-h" | "--help" => .Help,
+        "" => fail UsageError { message: "'config' needs a command: path or init" },
+        _ => fail UsageError { message: "unrecognized config command '$action'" },
+    }
+}
+
+priv fn logs_warnings(level: str) -> bool fails { UsageError } {
+    match std.text.ascii_lower_str(level) {
+        "off" | "error" => false,
+        "warn" | "info" | "debug" | "trace" => true,
+        _ => fail UsageError { message: "invalid value '$level' for '--log-level'" },
+    }
+}

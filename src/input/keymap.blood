@@ -1,0 +1,164 @@
+/// Maps a key press to an `Action` for the current mode.
+namespace lazyjust.input
+
+/// A key press: what it types, or a `KEY_*` code, with its `terminal.MOD_*` bits.
+@derive(Copy, Eq, Show)
+pub struct Key {
+    pub code: u32
+    pub mods: u8 = 0
+}
+
+pub fn Key.ctrl(k: Key) -> bool { (k.mods & terminal.MOD_CTRL) != 0 }
+pub fn Key.alt(k: Key) -> bool { (k.mods & terminal.MOD_ALT) != 0 }
+pub fn Key.shift(k: Key) -> bool { (k.mods & terminal.MOD_SHIFT) != 0 }
+
+// `terminal`'s key codes, spelled out because a `match` pattern needs a literal constant.
+// `keymap_tests.blood` checks that they agree.
+pub const KEY_TAB: u32 = 9
+pub const KEY_ENTER: u32 = 13
+pub const KEY_ESCAPE: u32 = 27
+pub const KEY_BACKSPACE: u32 = 127
+pub const KEY_INSERT: u32 = 57348
+pub const KEY_DELETE: u32 = 57349
+pub const KEY_LEFT: u32 = 57350
+pub const KEY_RIGHT: u32 = 57351
+pub const KEY_UP: u32 = 57352
+pub const KEY_DOWN: u32 = 57353
+pub const KEY_PAGE_UP: u32 = 57354
+pub const KEY_PAGE_DOWN: u32 = 57355
+pub const KEY_HOME: u32 = 57356
+pub const KEY_END: u32 = 57357
+pub const KEY_F1: u32 = 57364
+pub const KEY_F12: u32 = 57375
+
+/// The text a key types on its own, or `None` for control, function and navigation keys.
+pub fn Key.text(k: Key) -> Option<str> {
+    let private_use = k.code >= 0xE000 && k.code <= 0xF8FF
+    if k.ctrl() || k.alt() || k.code < 32 || k.code == 127 || private_use { return .None }
+    .Some(std.text.from_scalar(k.code))
+}
+
+/// What `key` means in `mode`. Keys meant for a focused session never get here.
+pub fn action_for(key: Key, mode: lazyjust.app.Mode) -> Option<lazyjust.app.Action> {
+    if key.ctrl() && key.code == 'c' { return .Some(.RequestQuit) }
+    match mode {
+        .Normal => normal_mode(key),
+        .FilterInput => filter_mode(key),
+        .Help { .. } => help_mode(key),
+        .Confirm { .. } => confirm_mode(key),
+        .Dropdown { .. } => dropdown_mode(key),
+        .ParamInput { .. } => param_mode(key),
+        .ErrorsList => errors_mode(key),
+        .ThemePicker { .. } => picker_mode(key),
+    }
+}
+
+priv fn normal_mode(k: Key) -> Option<lazyjust.app.Action> {
+    match k.code {
+        KEY_DOWN => return .Some(.CursorDown),
+        KEY_UP => return .Some(.CursorUp),
+        KEY_LEFT => return .Some(.CycleHistoryPrev),
+        KEY_RIGHT => return .Some(.CycleHistoryNext),
+        KEY_TAB => return .Some(.CycleFocus),
+        KEY_ENTER => return .Some(.RunHighlighted(k.shift())),
+        KEY_F1 => return .Some(.OpenHelp),
+        KEY_F12 => return .Some(.FocusList),
+        _ => {},
+    }
+    if k.ctrl() {
+        return match k.code {
+            'o' => .Some(.FocusNextSession),
+            'i' => .Some(.FocusPrevSession),
+            _ => .None,
+        }
+    }
+    match k.code {
+        'q' => .Some(.RequestQuit),
+        'j' => .Some(.CursorDown),
+        'k' => .Some(.CursorUp),
+        'h' => .Some(.CycleHistoryPrev),
+        'l' => .Some(.CycleHistoryNext),
+        '/' => .Some(.EnterFilter),
+        'd' => .Some(.OpenDropdown),
+        '?' => .Some(.OpenHelp),
+        'e' => .Some(.OpenErrors),
+        '>' => .Some(.GrowLeftPane),
+        '<' => .Some(.ShrinkLeftPane),
+        '=' => .Some(.ResetSplit),
+        'K' => .Some(.RequestKillSession),
+        'x' => .Some(.RequestCloseSession),
+        'L' => .Some(.CopyLogPath),
+        'r' => .Some(.RunHighlighted(true)),
+        't' => .Some(.OpenThemePicker),
+        KEY_ESCAPE => .Some(.CancelFilter),
+        _ => .None,
+    }
+}
+
+priv fn filter_mode(k: Key) -> Option<lazyjust.app.Action> {
+    match k.code {
+        KEY_ESCAPE => .Some(.CancelFilter),
+        KEY_ENTER => .Some(.CommitFilter),
+        KEY_BACKSPACE => .Some(.FilterBackspace),
+        _ => if k.text() is .Some(text) { .Some(.FilterText(text)) } else { .None },
+    }
+}
+
+priv fn help_mode(k: Key) -> Option<lazyjust.app.Action> {
+    match k.code {
+        KEY_ESCAPE | 'q' | '?' | KEY_F1 => .Some(.CloseHelp),
+        'j' | KEY_DOWN => .Some(.HelpScrollDown(1)),
+        'k' | KEY_UP => .Some(.HelpScrollUp(1)),
+        KEY_PAGE_DOWN => .Some(.HelpScrollDown(10)),
+        KEY_PAGE_UP => .Some(.HelpScrollUp(10)),
+        KEY_HOME => .Some(.HelpScrollHome),
+        KEY_END => .Some(.HelpScrollEnd),
+        _ => .None,
+    }
+}
+
+priv fn errors_mode(k: Key) -> Option<lazyjust.app.Action> {
+    match k.code {
+        KEY_ESCAPE | 'q' | 'e' => .Some(.CloseErrors),
+        _ => .None,
+    }
+}
+
+priv fn confirm_mode(k: Key) -> Option<lazyjust.app.Action> {
+    match k.code {
+        'y' | 'q' | KEY_ENTER => .Some(.AcceptConfirm),
+        'n' | 'c' | KEY_ESCAPE => .Some(.CancelConfirm),
+        _ => .None,
+    }
+}
+
+priv fn dropdown_mode(k: Key) -> Option<lazyjust.app.Action> {
+    match k.code {
+        KEY_ESCAPE => .Some(.CancelDropdown),
+        KEY_ENTER => .Some(.SelectDropdown),
+        'j' | KEY_DOWN => .Some(.DropdownCursorDown),
+        'k' | KEY_UP => .Some(.DropdownCursorUp),
+        KEY_BACKSPACE => .Some(.DropdownBackspace),
+        _ => if k.text() is .Some(text) { .Some(.DropdownText(text)) } else { .None },
+    }
+}
+
+priv fn picker_mode(k: Key) -> Option<lazyjust.app.Action> {
+    match k.code {
+        KEY_ESCAPE => .Some(.PickerCancel),
+        KEY_ENTER => .Some(.PickerConfirm),
+        'j' | KEY_DOWN => .Some(.PickerDown),
+        'k' | KEY_UP => .Some(.PickerUp),
+        _ => .None,
+    }
+}
+
+priv fn param_mode(k: Key) -> Option<lazyjust.app.Action> {
+    match k.code {
+        KEY_ESCAPE => .Some(.CancelParam),
+        KEY_TAB => .Some(.ParamNext),
+        KEY_ENTER => .Some(.ParamCommit),
+        KEY_BACKSPACE => .Some(.ParamBackspace),
+        _ => if k.text() is .Some(text) { .Some(.ParamText(text)) } else { .None },
+    }
+}

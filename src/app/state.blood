@@ -1,0 +1,101 @@
+/// The whole UI state. Only `reduce` and the event loop change it.
+namespace lazyjust.app
+
+pub const SPLIT_MIN: f64 = 0.15
+pub const SPLIT_MAX: f64 = 0.70
+pub const SPLIT_STEP: f64 = 0.05
+pub const SPLIT_DEFAULT: f64 = 0.30
+
+pub struct App {
+    pub justfiles: Vec<Justfile>
+    pub active_justfile: u64 = 0
+    pub filter: str = ""
+    /// Index into `visible`, the recipes the list shows.
+    pub list_cursor: u64 = 0
+    pub sessions: Vec<SessionMeta> = []
+    pub active_session: Option<u64> = .None
+    pub focus: Focus = .List
+    pub mode: Mode = .Normal
+    pub split_ratio: f64 = 0.30
+    pub theme: lazyjust.theme.Theme
+    pub theme_name: str
+    pub icon_style: lazyjust.ui.IconStyle = .Round
+    pub startup_errors: Vec<LoadError> = []
+    pub next_session_id: u64 = 1
+    pub status_message: Option<str> = .None
+    pub list_mode: ListMode = .Active
+    pub discovery_root: str = "."
+    /// `$HOME`, shown as `~`; empty when unset.
+    pub home: str = ""
+    pub list: ListView = ListView { rows: [] }
+    /// The recipes that pass the filter, in the order they are drawn.
+    pub visible: Vec<RecipePos> = []
+    /// Text waiting to go to the clipboard.
+    pub clipboard: Option<str> = .None
+    /// Lines waiting to go to the application log.
+    pub warnings: Vec<str> = []
+}
+
+/// Fills in the derived list state of a freshly built `App`.
+pub fn App.start(move app: App) -> App {
+    app.rebuild_list()
+    app
+}
+
+/// Rebuilds the rows after the justfile or list mode changed, back at the top and unfiltered.
+pub fn App.rebuild_list(mut app: App) {
+    app.list = ListView.build(app.justfiles, app.list_mode, app.active_justfile)
+    app.filter = ""
+    app.list_cursor = 0
+    app.refilter()
+}
+
+/// Recomputes `visible` from the filter. The list draws these rows and the cursor indexes
+/// them, so what is highlighted is always what runs.
+pub fn App.refilter(mut app: App) {
+    let positions = app.list.positions()
+    let names: Vec<str> = [app.justfiles[p.jf].recipes[p.recipe].name.clone() for p in positions]
+    let matched: Vec<RecipePos> = [positions[i] for i in fuzzy_match(names, app.filter)]
+    if app.list_mode is .All {
+        // Keep each justfile's matches under its own heading.
+        let grouped: Vec<RecipePos> = []
+        for jf in 0..app.justfiles.len() {
+            for p in matched {
+                if p.jf == jf { grouped.push(p) }
+            }
+        }
+        app.visible = grouped
+    } else {
+        app.visible = matched
+    }
+    app.list_cursor = std.num.min(app.list_cursor, sat_sub(app.visible.len(), 1))
+}
+
+pub fn App.current_justfile(app: App) -> Option<view Justfile> { app.justfiles.get_view(app.active_justfile) }
+
+pub fn App.recipe_at(app: App, row: u64) -> Option<view Recipe> {
+    let .Some(pos) = app.visible.get_cloned(row) else { return .None }
+    let .Some(jf) = app.justfiles.get_view(pos.jf) else { return .None }
+    jf.recipes.get_view(pos.recipe)
+}
+
+pub fn App.recipe_at_cursor(app: App) -> Option<view Recipe> { app.recipe_at(app.list_cursor) }
+
+pub fn App.take_session_id(mut app: App) -> u64 {
+    let id = app.next_session_id
+    app.next_session_id += 1
+    id
+}
+
+pub fn App.session_index(app: App, id: u64) -> Option<u64> { app.sessions.find_index { s => s.id == id } }
+
+pub fn App.session(app: App, id: u64) -> Option<view SessionMeta> {
+    let .Some(i) = app.session_index(id) else { return .None }
+    app.sessions.get_view(i)
+}
+
+/// Whether any session still has a process attached.
+pub fn App.has_live_sessions(app: App) -> bool { app.sessions.any({ s => s.status.is_live() }) }
+
+/// `a - b`, stopping at zero.
+pub fn sat_sub(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
