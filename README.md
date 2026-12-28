@@ -22,14 +22,33 @@ just install    # copies it to ~/.local/bin
 
 The first build downloads Blood's packages, about 200 MB, so it takes a while.
 
-Blood looks for C headers in the usual system folders only, so on NixOS the build has to run in a
-container. This needs Docker; the binary runs on the host:
+Blood is pre-alpha and changes quickly: use the version pinned in `mise.toml`.
+
+### With Nix
+
+The flake builds lazyjust from source, runs the tests, and puts `just` within its reach if you have
+none of your own:
 
 ```sh
-just container build
+nix run git+ssh://git@github.com/nickhartjes/lazyjust-blood
+nix profile install git+ssh://git@github.com/nickhartjes/lazyjust-blood
 ```
 
-Blood is pre-alpha and changes quickly: use the version pinned in `mise.toml`.
+`overlays.default` adds it to nixpkgs as `lazyjust`. The Rust version installs a command of the same
+name, so keep only one of the two in a profile.
+
+Blood only finds C headers in the usual system folders or next to the compiler, so on NixOS use the
+flake's shell, which has a clang arranged that way:
+
+```sh
+nix develop
+just build
+```
+
+Without Nix or the headers, `just container build` does the same in Docker.
+
+When changing versions: Blood's is in both `mise.toml` and `nix/blood.nix`, and a new `package.lock`
+needs a new hash in `nix/package.nix`.
 
 Linux is the only platform this has been run on. There is code for macOS paths, but it is untested.
 Windows is not supported.
@@ -139,7 +158,7 @@ just test       # the tests alone
 just embed      # after changing anything in assets/
 ```
 
-CI runs the same recipes on every pull request and on `main`, and keeps the Linux binary for two weeks.
+CI runs the same recipes on every pull request and on `main`, builds the Nix package, and keeps the Linux binary for two weeks.
 
 | Folder | What is in it |
 |---|---|
