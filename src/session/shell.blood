@@ -1,33 +1,67 @@
 /// The command line typed into a session's shell.
 namespace lazyjust.session
 
-/// Quotes `s` as one POSIX shell word.
+/// Shells that need something of their own. `Posix` is any other, such as dash or ksh.
+@derive(Copy, Eq, Show)
+pub enum ShellKind { Posix, Bash, Zsh, Fish }
+
+/// Goes by the name of the program, `$SHELL` as a rule.
+pub fn ShellKind.of(program: str) -> ShellKind {
+    let name: str = (std.path.file_name_view(program) ?? "").to_owned()
+    match name {
+        "bash" => .Bash,
+        "zsh" => .Zsh,
+        "fish" => .Fish,
+        _ => .Posix,
+    }
+}
+
+/// Quotes `s` as one word.
 ///
 /// This is the only thing between recipe names, paths and arguments and a shell that will run
-/// them. Single quotes are used because nothing inside them is special except the quote itself,
-/// which becomes `'\''`.
-pub fn shell_quote(s: str) -> str { "'${std.text.replace(s, "'", "'\\''")}'" }
+/// them. In POSIX shells nothing inside single quotes is special except the quote itself, which
+/// becomes `'\''`. In fish a backslash is special there too.
+pub fn ShellKind.quote(kind: ShellKind, s: str) -> str {
+    if kind is .Fish {
+        "'${std.text.replace(std.text.replace(s, "\\", "\\\\"), "'", "\\'")}'"
+    } else {
+        "'${std.text.replace(s, "'", "'\\''")}'"
+    }
+}
 
 /// Runs `recipe` between the two markers `Scanner` looks for; the second carries the exit code.
-pub fn prime_line(justfile: str, recipe: str, args: Vec<str>) -> str {
-    let line = "printf '\\033]1337;LazyjustStart\\007' ; just --justfile ${shell_quote(justfile)} ${shell_quote(recipe)}"
-    for a in args { line.push(" ${shell_quote(a)}") }
-    line.push(" ; printf '\\033]1337;LazyjustDone=%d\\007' $$?")
+///
+/// What goes before the first marker leaves `shown_line` in the shell's history rather than all of
+/// this. bash replaces the line it is running; zsh and fish add an entry, and forget a line that
+/// starts with a space (zsh only with `hist_ignore_space`). fish 3 cannot append; its `history`
+/// function would start a search instead, hence the builtin, which only fails.
+pub fn prime_line(kind: ShellKind, justfile: str, recipe: str, args: Vec<str>) -> str {
+    let shown = kind.quote(shown_line(kind, justfile, recipe, args))
+    let line: str = match kind {
+        .Posix => "",
+        .Bash => "history -s -- $shown ; ",
+        .Zsh => " print -rs -- $shown ; ",
+        .Fish => " builtin history append -- $shown 2>/dev/null ; ",
+    }
+    line.push("printf '\\033]1337;LazyjustStart\\007' ; just --justfile ${kind.quote(justfile)} ${kind.quote(recipe)}")
+    for a in args { line.push(" ${kind.quote(a)}") }
+    let code = if kind is .Fish { "$$status" } else { "$$?" }
+    line.push(" ; printf '\\033]1337;LazyjustDone=%d\\007' $code")
     line
 }
 
 /// What is shown instead of `prime_line`: the command a person would type in that folder.
-pub fn shown_line(justfile: str, recipe: str, args: Vec<str>) -> str {
+pub fn shown_line(kind: ShellKind, justfile: str, recipe: str, args: Vec<str>) -> str {
     let file: str = (std.path.file_name_view(justfile) ?? "").to_owned()
     let name = std.text.ascii_lower_str(file)
     let line = "just"
-    if name != "justfile" && name != ".justfile" { line.push(" --justfile ${quote_if_needed(file)}") }
-    line.push(" ${quote_if_needed(recipe)}")
-    for a in args { line.push(" ${quote_if_needed(a)}") }
+    if name != "justfile" && name != ".justfile" { line.push(" --justfile ${kind.quote_if_needed(file)}") }
+    line.push(" ${kind.quote_if_needed(recipe)}")
+    for a in args { line.push(" ${kind.quote_if_needed(a)}") }
     line
 }
 
-priv fn quote_if_needed(s: str) -> str {
+priv fn ShellKind.quote_if_needed(kind: ShellKind, s: str) -> str {
     let bytes: [u8] = s
     let plain = !bytes.is_empty()
     for b in bytes {
@@ -36,5 +70,5 @@ priv fn quote_if_needed(s: str) -> str {
             plain = false
         }
     }
-    if plain { s.clone() } else { shell_quote(s) }
+    if plain { s.clone() } else { kind.quote(s) }
 }

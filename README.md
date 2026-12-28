@@ -85,6 +85,10 @@ and `.git`. It finds `justfile`, `Justfile`, `.justfile` and `*.just`.
 `L` copies through the terminal (OSC 52), which also works over SSH. Inside tmux that needs
 `set -g set-clipboard on` or `set -g allow-passthrough on`. The status bar shows the path either way.
 
+Sessions run in `$SHELL`: bash, zsh, fish, or another POSIX shell such as dash. In the first three,
+the up arrow brings back the plain `just` command (fish needs version 4 for that). In zsh, `setopt hist_ignore_space` also keeps the
+longer line that lazyjust types out of the history.
+
 ## Configuration
 
 The file is `$XDG_CONFIG_HOME/lazyjust/config.toml`, or `~/.config/lazyjust/config.toml`. Setting

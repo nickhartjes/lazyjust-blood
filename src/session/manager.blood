@@ -70,6 +70,7 @@ pub fn Manager.spawn(mut m: Manager, req: SpawnRequest) -> lazyjust.app.SessionM
     fails { std.sys.IoError }
 {
     let shell = std.sys.Env.var_non_empty("SHELL") ?? "/bin/sh"
+    let kind = ShellKind.of(shell)
     let cwd: str = (std.path.parent_view(req.justfile) ?? ".").to_owned()
     let child = pty.Pty.spawn(shell, ["-i"], pty.SpawnOptions { cwd, size: req.size })?
     if child.wait_handle().as_raw_fd() is .Some(fd) {
@@ -86,8 +87,8 @@ pub fn Manager.spawn(mut m: Manager, req: SpawnRequest) -> lazyjust.app.SessionM
         log_cap: req.log_cap,
         scanner: Scanner.new(),
         outbox: std.bytes.Bytes.new(),
-        prime: .Some(prime_line(req.justfile, req.recipe, req.args)),
-        stand_in: shown_line(req.justfile, req.recipe, req.args),
+        prime: .Some(prime_line(kind, req.justfile, req.recipe, req.args)),
+        stand_in: shown_line(kind, req.justfile, req.recipe, req.args),
         reveal_at_ns: .None,
         started_ns: now,
         last_output_ns: .None,
