@@ -1,0 +1,14 @@
+/// Writes `src/features/scenarios_tests.blood`; with `--check` it fails when that file is stale.
+/// Run it from the project's folder: see `just features`.
+namespace features
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    bdd.project_main(std.os.args(), bdd.Project {
+        steps: ["src/features/steps_tests.blood"],
+        features: ["features"],
+        out: "src/features/scenarios_tests.blood",
+        ns: "lazyjust.features",
+        program: "lazyjust.main()",
+        only: .Binary,
+    })
+}
