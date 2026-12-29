@@ -1,0 +1,131 @@
+/// What the sentences in `features/*.feature` do. Each scenario runs the built program in a home
+/// folder of its own. Steps fail through `bdd`, never `assert`: that would leave the folder behind.
+namespace lazyjust.features
+
+pub struct Ran { pub status: u64, pub out: str, pub err: str }
+
+pub service Program {
+    fn run(args: Vec<str>) fails { bdd.Failed }
+    fn last() -> Ran
+    fn hide_just()
+    /// `.None` when there is no config file.
+    fn config() -> Option<str> fails { bdd.Failed }
+    fn write_config(text: str) fails { bdd.Failed }
+}
+
+priv struct State { ran: Ran, path: str }
+
+priv fn new_state(path: str) -> std.sync.Shared<std.sync.Mutex<State>> {
+    std.sync.Shared.new_mutex<State>(State { ran: Ran { status: 999, out: "", err: "" }, path: path.clone() })
+}
+
+priv fn config_in(home: str) -> str { "$home/config/lazyjust/config.toml" }
+
+pub layer Built(move bin: str, move home: str, move path: str): Program needs { std.sys.Fs, std.sys.Process } {
+    let state: std.sync.Shared<std.sync.Mutex<State>> = new_state(path)
+    let config_file: str = config_in(home)
+
+    fn run(args: Vec<str>) fails { bdd.Failed } {
+        let search = std.sync.Shared.with_mutex<State, str>(state, |mut s: State| -> str { s.path.clone() })
+        let cmd = std.sys.command(bin)
+        cmd.args = args.clone()
+        cmd.cwd = home.clone()
+        cmd.env = .Some(["HOME=$home", "XDG_CONFIG_HOME=$home/config", "XDG_STATE_HOME=$home/state", "PATH=$search"])
+        cmd.timeout_ns = 20000000000
+        let output = try { std.sys.Process.run_status(cmd)? } catch {
+            std.sys.IoError { kind, .. } => fail bdd.Failed { msg: "cannot run $bin: ${std.sys.IoKind.message(kind)}" },
+        }
+        let status: u64 = match output.status { .Code(c) => c.to_u64(), _ => 998 }
+        std.sync.Shared.with_mutex<State, ()>(state, |mut s: State| -> () {
+            s.ran = Ran { status, out: output.stdout.clone(), err: output.stderr.clone() }
+        })
+    }
+
+    fn last() -> Ran {
+        std.sync.Shared.with_mutex<State, Ran>(state, |mut s: State| -> Ran {
+            Ran { status: s.ran.status, out: s.ran.out.clone(), err: s.ran.err.clone() }
+        })
+    }
+
+    fn hide_just() {
+        std.sync.Shared.with_mutex<State, ()>(state, |mut s: State| -> () { s.path = "$home/no-programs" })
+    }
+
+    fn config() -> Option<str> fails { bdd.Failed } {
+        try {
+            if std.sys.Fs.exists(config_file)? { .Some(std.sys.Fs.read_text(config_file)?) } else { .None }
+        } catch { _ => fail bdd.Failed { msg: "cannot read $config_file" } }
+    }
+
+    fn write_config(text: str) fails { bdd.Failed } {
+        try {
+            std.sys.Fs.make_dir_all("$home/config/lazyjust")?
+            std.sys.write_text(config_file, text)?
+        } catch { _ => fail bdd.Failed { msg: "cannot write $config_file" } }
+    }
+}
+
+/// The program under test. `just test` builds it and sets this.
+pub fn program_path() -> str needs { std.sys.Env } fails { bdd.Failed } {
+    std.sys.Env.var_non_empty("LAZYJUST_BIN") ?? fail bdd.Failed { msg: "LAZYJUST_BIN is not set: use `just test`" }
+}
+
+// @driver binary
+// provide { std.sys.Host }
+// let bin: str = program_path()?
+// let folder: std.r#test.TempDir = std.r#test.TempDir.with_prefix("lazyjust")?
+// let home: str = folder.keep()
+// defer std.sys.Fs.remove_tree(home)?
+// let path: str = std.sys.Env.var_non_empty("PATH") ?? ""
+// provide { Built(move bin, move home.clone(), move path) }
+// @end
+
+/// @step just is not installed
+pub fn just_is_missing() needs { Program } { Program.hide_just() }
+
+/// @step the config file:
+pub fn given_config(text: str) needs { Program } fails { bdd.Failed } { Program.write_config("$text\n")? }
+
+/// Splits on spaces; quotes mean nothing.
+/// @step I run {string}
+pub fn i_run(line: str) needs { Program } fails { bdd.Failed } {
+    let words = line.split(" ")
+    bdd.check(words[0] == "lazyjust", "only lazyjust can be run here, not ${words[0]}")?
+    let args: Vec<str> = []
+    for word in words[1..words.len()] { args.push(word.clone()) }
+    Program.run(args)?
+}
+
+/// @step the exit code is {int}
+pub fn exit_code_is(code: u64) needs { Program } fails { bdd.Failed } {
+    let ran = Program.last()
+    bdd.expect_eq("exit code (stderr: ${ran.err})", ran.status, code)?
+}
+
+/// @step stdout contains {string}
+pub fn stdout_contains(part: str) needs { Program } fails { bdd.Failed } {
+    bdd.expect_contains("stdout", Program.last().out, part)?
+}
+
+/// @step stdout is empty
+pub fn stdout_is_empty() needs { Program } fails { bdd.Failed } { bdd.expect_eq("stdout", Program.last().out, "")? }
+
+/// @step stderr contains {string}
+pub fn stderr_contains(part: str) needs { Program } fails { bdd.Failed } {
+    bdd.expect_contains("stderr", Program.last().err, part)?
+}
+
+/// @step the config file is:
+pub fn config_is(text: str) needs { Program } fails { bdd.Failed } {
+    bdd.expect_eq("config file", Program.config()? ?? "<no such file>", "$text\n")?
+}
+
+/// @step the config file contains {string}
+pub fn config_contains(part: str) needs { Program } fails { bdd.Failed } {
+    bdd.expect_contains("config file", Program.config()? ?? "<no such file>", part)?
+}
+
+/// @step there is no config file
+pub fn no_config() needs { Program } fails { bdd.Failed } {
+    bdd.check(Program.config()? is .None, "there is a config file")?
+}

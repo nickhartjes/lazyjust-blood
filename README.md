@@ -48,7 +48,8 @@ just build
 Without Nix or the headers, `just container build` does the same in Docker.
 
 When changing versions: Blood's is in both `mise.toml` and `nix/blood.nix`, and a new `package.lock`
-needs a new hash in `nix/package.nix`.
+needs a new hash in `nix/package.nix`. blood-bdd's is in both `package.blood` and
+`tools/features/package.blood`.
 
 Linux is the only platform this has been run on. There is code for macOS paths, but it is untested.
 Windows is not supported.
@@ -155,10 +156,17 @@ Press `t` inside lazyjust to open the interactive picker; Enter saves to config,
 ```sh
 just            # check, lint, test, build
 just test       # the tests alone
+just features   # after changing features/ or its steps: writes their tests
 just embed      # after changing anything in assets/
 ```
 
 CI runs the same recipes on every pull request and on `main`, builds the Nix package, and keeps the Linux binary for two weeks.
+
+`features/` describes behaviour in Gherkin.
+[blood-bdd](https://github.com/donvargax/blood-bdd) turns each scenario into a test that runs the
+built program in an empty home folder. The sentences are defined in
+`src/features/steps_tests.blood`; `scenarios_tests.blood` beside it is generated, and CI fails when
+it is out of date.
 
 | Folder | What is in it |
 |---|---|

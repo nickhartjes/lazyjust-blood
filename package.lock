@@ -9,6 +9,27 @@ Lock {
       path: "pkg/ansi"
     }
     LockedDep {
+      name: "bdd"
+      url: "https://github.com/donvargax/blood-bdd.git"
+      version: "0.5.1"
+      ref: "refs/tags/v0.5.1"
+      commit: "51e1e0f31d5433c6d10dd3c93243742c299d7afe"
+      hash: "blake3:e0fce110a6b7c412d9f8c272258272c977d640ebb2a098e824f545a90310ce85"
+      path: "bdd"
+      deps: ["bdd.exitcode", "gherkin"]
+      test_only: true
+      caps: [.Fs, .Stdio]
+    }
+    LockedDep {
+      name: "bdd.exitcode"
+      url: "https://github.com/donvargax/blood-bdd.git"
+      version: "0.5.1"
+      commit: "51e1e0f31d5433c6d10dd3c93243742c299d7afe"
+      hash: "blake3:98aef3b298fd4983d6e440f61b33d771fe81350ea192ee405f2a700c92b15255"
+      path: "exitcode"
+      test_only: true
+    }
+    LockedDep {
       name: "fuzzy"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -16,6 +37,15 @@ Lock {
       commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
       hash: "blake3:5f602ff9debc358569a8d9d26fd765a47674c4b64efd12f00ae1642404b715f0"
       path: "pkg/fuzzy"
+    }
+    LockedDep {
+      name: "gherkin"
+      url: "https://github.com/donvargax/blood-bdd.git"
+      version: "0.5.1"
+      commit: "51e1e0f31d5433c6d10dd3c93243742c299d7afe"
+      hash: "blake3:672d42dc96fce700cb1610cccd95144255836f8fbeb01f4ad9c60b0309284a51"
+      path: "gherkin"
+      test_only: true
     }
     LockedDep {
       name: "pty"

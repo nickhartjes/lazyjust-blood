@@ -1,7 +1,7 @@
 image := "lazyjust-build"
 
 # Check, lint, test and build
-default: check lint test build
+default: check check-features lint test build
 
 # Download the packages in package.lock; the first time takes a while
 fetch:
@@ -14,14 +14,24 @@ check: fetch
 lint: fetch
     blood lint
 
-# Every *_tests.blood file at once; some run real shells
-test: fetch
+# Write the tests for features/*.feature; run it after changing one, or its steps
+features *flags:
+    mkdir -p dist
+    cd tools/features && blood pkg fetch && blood build features.main -o ../../dist/features
+    ./dist/features {{flags}}
+
+# Fail when the tests for features/*.feature are out of date
+check-features: (features "--check")
+
+# Every *_tests.blood file at once; some run real shells, the features run the built program
+test: build
     #!/usr/bin/env bash
     set -uo pipefail
     logs=$(mktemp -d); trap 'rm -rf "$logs"' EXIT
     blood check || exit 1
+    export LAZYJUST_BIN="$PWD/dist/lazyjust"
     pids=()
-    files=$(find src -name '*_tests.blood' | sort)
+    files=$(grep -rl --include='*_tests.blood' '^test ' src | sort)   # steps_tests.blood has none of its own
     for f in $files; do
         blood test "$f" > "$logs/$(basename "$f")" 2>&1 & pids+=($!)
     done

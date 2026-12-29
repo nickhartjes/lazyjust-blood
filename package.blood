@@ -18,4 +18,5 @@ Package {
         Dep { name: "vt", source: .Blood },
         Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true },
     ]
+    test_deps: [Dep { name: "bdd", source: .Git { url: "https://github.com/donvargax/blood-bdd.git", tag: "v0.5.1", path: "bdd" }, caps: [.Fs, .Stdio] }]
 }
