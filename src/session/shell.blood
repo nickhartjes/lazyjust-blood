@@ -16,6 +16,13 @@ pub fn ShellKind.of(program: str) -> ShellKind {
     }
 }
 
+/// Like `of`, but follows links when the name says nothing: `/bin/sh` is often a link to bash.
+pub fn ShellKind.detect(program: str) -> ShellKind needs { std.sys.Fs } {
+    let kind = ShellKind.of(program)
+    if !(kind is .Posix) { return kind }
+    ShellKind.of((try std.sys.Fs.resolve(program)).ok() ?? program)
+}
+
 /// Quotes `s` as one word.
 ///
 /// This is the only thing between recipe names, paths and arguments and a shell that will run
