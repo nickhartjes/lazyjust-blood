@@ -19,6 +19,20 @@ test "shells are told apart by name" {
     assert ShellKind.of("/usr/bin/fish") is .Fish && ShellKind.of("/bin/sh") is .Posix
 }
 
+test "an sh that links to bash is bash" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("lazyjust")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        for name in ["bash", "dash"] {
+            std.sys.write_text(tmp.join(name)?, "")?
+            std.sys.Fs.symlink(name, tmp.join("$name-sh")?)?
+        }
+        assert ShellKind.detect(tmp.join("bash-sh")?) is .Bash
+        assert ShellKind.detect(tmp.join("dash-sh")?) is .Posix
+        assert ShellKind.detect(tmp.join("missing")?) is .Posix
+    }
+}
+
 test "the typed line runs the recipe and prints the markers" {
     let start = "printf '\\033]1337;LazyjustStart\\007' ; "
     let done = " ; printf '\\033]1337;LazyjustDone=%d\\007' $$"
